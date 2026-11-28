@@ -1,38 +1,49 @@
 <#
 .SYNOPSIS
-    Licences Microsoft 365 payées pour des « fantômes » : comptes bloqués ou inactifs depuis 90 jours,
-    licences non attribuées, et coût mensuel gaspillé, dans un rapport HTML.
+    Fraude au virement : détecte les transferts et les règles de messagerie suspectes sur toutes les
+    boîtes Exchange Online d'un tenant Microsoft 365, et exporte un fichier daté (CSV pour Excel).
 
 .DESCRIPTION
     Interface graphique, sans paramètre (lancement par double-clic via Lanceur-Scripts-JESTO.cmd).
-    Script en LECTURE SEULE : il ne modifie rien dans le tenant.
+    Script en LECTURE SEULE : il ne modifie et ne supprime rien.
 
-    1. Réglages : case « association » et dossier du rapport (Documents par défaut).
-    2. Connexion Microsoft 365, puis analyse :
-       - comptes licenciés bloqués, inactifs depuis plus de 90 jours, ou jamais connectés ;
-       - licences achetées mais non attribuées ;
-       - valorisation au prix public Microsoft France (HT, engagement annuel).
-    3. Résultat : synthèse et ouverture du rapport HTML.
+    1. Réglages : dossier du fichier de résultats (Documents par défaut).
+    2. Connexion Exchange Online, puis contrôle de toutes les boîtes (utilisateurs et partagées) :
+       - transferts configurés au niveau de la boîte (ForwardingSmtpAddress, ForwardingAddress) ;
+       - règles de boîte de réception qui transfèrent ou redirigent (ForwardTo, RedirectTo,
+         ForwardAsAttachmentTo), qui suppriment, ou qui déplacent vers des dossiers peu consultés
+         (Flux RSS, Archive, Éléments supprimés...) ;
+       - gravité « Élevée » pour toute règle qui supprime ou cache des mails, avec ou sans
+         mots-clés financiers (virement, RIB, facture...) ; le nom vide ou réduit à un signe
+         et les règles masquées sont aussi signalés ;
+       - destinataires hors des domaines acceptés du tenant ;
+       - stratégies anti-spam sortantes qui autorisent le transfert externe automatique.
+    3. Résultat : synthèse, liste des constats par gravité, fichier CSV daté (preuve de contrôle).
 
-    Dernière activité : dernière connexion réussie (tenant avec Microsoft Entra ID P1, inclus dans
-    Business Premium et Microsoft 365 E3/E5), sinon rapport d'activité Microsoft 365 sur 180 jours.
-    Associations : Business Basic compté comme subvention gratuite (jusqu'à 300 utilisateurs),
-    Business Standard et Premium au tarif associatif ; le rapport compte les licences gratuites
-    occupées par des fantômes.
+    Au-delà de 300 boîtes, les règles sont lues en parallèle sur 12 fils (une seconde fenêtre de
+    connexion s'ouvre, même compte). Si Microsoft limite les requêtes, le script retire 2 fils
+    à chaque limitation, jusqu'à 1, et relit les boîtes refusées.
+
+    Si une règle suspecte est trouvée : ne la supprimez pas tout de suite, c'est une preuve.
+    Traitez le compte (sessions, mot de passe, double authentification, journaux de connexion).
 
 .NOTES
-    Version   : 1.4 – 2026-11-28
+    Version   : 1.2 – 2026-11-28
     Auteur    : Jesto Informatique – www.jesto.fr
-    Prérequis : Windows, PowerShell 7.2 ou plus. Aucun droit administrateur sur le PC.
-                Module Microsoft.Graph.Authentication (installé automatiquement pour l'utilisateur courant ;
+    Prérequis : Windows, PowerShell 7.6 ou plus. Aucun droit administrateur sur le PC.
+                Module ExchangeOnlineManagement (installé automatiquement pour l'utilisateur courant ;
                 la galerie PSGallery n'est passée en « Trusted » que le temps de l'installation).
-                Compte Microsoft 365 avec le rôle Lecteur général (Global Reader) au minimum.
-    Permissions Microsoft Graph demandées (déléguées, lecture seule) :
-                User.Read.All, AuditLog.Read.All, Organization.Read.All, Reports.Read.All
-    Prix      : tarifs publics Microsoft France, € HT par utilisateur et par mois, engagement annuel,
-                relevés le 28/11/2026. Vos prix réels peuvent différer (revendeur, remise, engagement mensuel).
+                Compte Microsoft 365 administrateur, ou au moins Lecteur général (Global Reader).
 #>
 #Requires -Version 7.2
+
+# ExchangeOnlineManagement 3.10 et plus exige .NET 10, donc PowerShell 7.6
+if ($PSVersionTable.PSVersion -lt [Version]'7.6.0') {
+    Write-Host "PowerShell $($PSVersionTable.PSVersion) : ce script exige PowerShell 7.6 ou plus récent." -ForegroundColor Red
+    Write-Host 'Mettez PowerShell à jour (commande : winget upgrade Microsoft.PowerShell), puis relancez.' -ForegroundColor Red
+    Read-Host 'Appuyez sur Entrée pour fermer'
+    exit 1
+}
 
 # WinForms exige un thread STA : relance de PowerShell 7 lui-même en -STA si besoin (jamais 5.1)
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -41,119 +52,12 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
 }
 
 $ErrorActionPreference = 'Stop'
-$VersionScript = '1.4'
-$DateReleveTarifs = '28/11/2026'
-$CultureFr = [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR')
-$JoursInactivite = 90
+$VersionScript = '1.2'
 
-# Prix personnalisés (facultatif, pour utilisateurs avertis) : € HT / utilisateur / mois, par code de licence.
-# Exemple : $PrixLicences = @{ 'SPB' = 17.50 }
-$PrixLicences = @{}
-
-# ---------------------------------------------------------------------------------------------
-# Prix publics Microsoft France, € HT / utilisateur / mois, engagement annuel (microsoft.com/fr-fr, 28/11/2026)
-# Clé = SkuPartNumber tel que renvoyé par Microsoft Graph (/subscribedSkus)
-# ---------------------------------------------------------------------------------------------
-$PrixPublics = @{
-    'O365_BUSINESS_ESSENTIALS'                       = 6.07   # Microsoft 365 Business Basic
-    'SMB_BUSINESS_ESSENTIALS'                        = 6.07   # Microsoft 365 Business Basic
-    'Microsoft_365_Business_Basic_EEA_(no_Teams)'    = 4.67   # Business Basic EEE (sans Teams)
-    'O365_BUSINESS_PREMIUM'                          = 12.13  # Microsoft 365 Business Standard
-    'SMB_BUSINESS_PREMIUM'                           = 12.13  # Microsoft 365 Business Standard
-    'Microsoft_365_Business_Standard_EEA_(no_Teams)' = 9.34   # Business Standard EEE (sans Teams)
-    'Office_365_w/o_Teams_Bundle_Business_Standard'  = 9.34   # Business Standard EEE (sans Teams)
-    'SPB'                                            = 19.06  # Microsoft 365 Business Premium
-    'Office_365_w/o_Teams_Bundle_Business_Premium'   = 16.28  # Business Premium EEE (sans Teams)
-    'O365_BUSINESS'                                  = 11.00  # Microsoft 365 Apps for business
-    'SMB_BUSINESS'                                   = 11.00  # Microsoft 365 Apps for business
-    'EXCHANGESTANDARD'                               = 3.50   # Exchange Online (Plan 1)
-    'EXCHANGEENTERPRISE'                             = 6.90   # Exchange Online (Plan 2)
-    'EXCHANGEARCHIVE_ADDON'                          = 2.60   # Archivage Exchange Online
-    'STANDARDPACK'                                   = 8.66   # Office 365 E1
-    'ENTERPRISEPREMIUM'                              = 41.42  # Office 365 E5
-    'M365_F1_COMM'                                   = 2.60   # Microsoft 365 F1
-    'M365_F1'                                        = 2.60   # Microsoft 365 F1
-    'SPE_F1'                                         = 8.66   # Microsoft 365 F3
-    'MDE_SMB'                                        = 2.60   # Microsoft Defender for Business
-    'MCOEV'                                          = 8.70   # Microsoft Teams Phone Standard
-    'MCOEVSMB_1'                                     = 8.70   # Microsoft Teams Phone Standard (PME)
-    'Teams_Ess'                                      = 3.50   # Microsoft Teams Essentials
-    'VISIOONLINE_PLAN1'                              = 4.30   # Visio (Plan 1)
-    'VISIOCLIENT'                                    = 13.00  # Visio (Plan 2)
-    'ENTERPRISEPACK'                                 = 26.27  # Office 365 E3
-    'PROJECTPROFESSIONAL'                            = 26.00  # Planificateur et Project (Plan 3)
-    'Microsoft_Teams_Rooms_Pro'                      = 34.70  # Salles Microsoft Teams Pro (par salle)
-    'INTUNE_A'                                       = 6.90   # Microsoft Intune Plan 1 - non affiché sur fr-fr : prix euro de microsoft.com/en-ie
-    'DYN365_BUSCENTRAL_ESSENTIAL'                    = 69.30  # Dynamics 365 Business Central Essentials - non affiché sur fr-fr : prix euro de fr-be, de-de, es-es
-    'Office_365_w/o_Teams_Bundle_E1'                 = 5.88   # Office 365 E1 EEE (sans Teams)
-    'SPE_E3'                                         = 37.78  # Microsoft 365 E3
-    'O365_w/o Teams Bundle_M3'                       = 30.36  # Microsoft 365 E3 EEE (sans Teams)
-    'SPE_E5'                                         = 58.13  # Microsoft 365 E5
-    'O365_w/o_Teams_Bundle_M5'                       = 50.71  # Microsoft 365 E5 EEE (sans Teams)
-    'O365_w/o_Teams_Bundle_E3'                       = 18.85  # Office 365 E3 EEE (sans Teams)
-    'Office_365_w/o_Teams_Bundle_E5'                 = 34.01  # Office 365 E5 EEE (sans Teams)
-    'OFFICESUBSCRIPTION'                             = 15.40  # Microsoft 365 Apps for enterprise
-    'Microsoft_Teams_EEA_New'                        = 7.41   # Microsoft Teams EEE
-    'M365_TEAMS_PREMIUM'                             = 8.70   # Microsoft Teams Premium
-    'M365_Copilot'                                   = 26.00  # Microsoft 365 Copilot
-    'Microsoft_365_Copilot'                          = 26.00  # Microsoft 365 Copilot
-    'EMS'                                            = 10.40  # Enterprise Mobility + Security E3
-    'EMSPREMIUM'                                     = 15.60  # Enterprise Mobility + Security E5
-    'AAD_PREMIUM'                                    = 6.10   # Microsoft Entra ID P1
-    'AAD_PREMIUM_P2'                                 = 8.70   # Microsoft Entra ID P2 - source tierce (corma.io) citant microsoft.com/fr-fr
-    'Workload_Identities_P2'                         = 2.60   # Microsoft Entra Workload ID
-    'ATP_ENTERPRISE'                                 = 1.73   # Microsoft Defender for Office 365 (Plan 1)
-    'THREAT_INTELLIGENCE'                            = 4.30   # Microsoft Defender for Office 365 (Plan 2) - prix euro de microsoft.com/en-ie
-    'TVM_Premium_Add_on'                             = 1.73   # Microsoft Defender Vulnerability Management (module)
-    'Microsoft_Intune_Suite'                         = 8.70   # Microsoft Intune Suite
-    'Microsoft_Intune_Advanced_Analytics'            = 4.30   # Analyses avancées Microsoft Intune
-    'SHAREPOINTSTANDARD'                             = 4.30   # SharePoint (Plan 1) - prix euro de microsoft.com/fr-be
-    'PROJECT_P1'                                     = 8.70   # Planificateur (Plan 1)
-    'Clipchamp_Standard'                             = 2.60   # Clipchamp Standard
-    'AGENT_365'                                      = 13.00  # Agent 365
-    'POWER_BI_PRO'                                   = 12.10  # Power BI Pro - sources tierces citant microsoft.com/fr-fr
-    'PBI_PREMIUM_PER_USER'                           = 20.80  # Power BI Premium par utilisateur - sources tierces citant microsoft.com/fr-fr
-    'POWERAUTOMATE_ATTENDED_RPA'                     = 13.00  # Power Automate Premium
-    'Power_Automate_per_process'                     = 130.00 # Power Automate Process (par bot)
-    'POWERAPPS_PER_USER'                             = 17.30  # Power Apps Premium - source tierce (power-platform.fr)
-    'DYN365_BUSCENTRAL_PREMIUM'                      = 95.30  # Dynamics 365 Business Central Premium
-    'DYN365_BUSCENTRAL_TEAM_MEMBER'                  = 6.90   # Dynamics 365 Business Central Team Members - prix euro de microsoft.com/fr-be
-    'CPC_B_2C_4RAM_128GB'                            = 26.20  # Windows 365 Business 2 vCPU, 4 Go, 128 Go
-    'CPC_B_2C_8RAM_128GB'                            = 33.70  # Windows 365 Business 2 vCPU, 8 Go, 128 Go
-    'CPC_B_4C_16RAM_128GB'                           = 52.40  # Windows 365 Business 4 vCPU, 16 Go, 128 Go
-    'CPC_E_2C_4GB_64GB'                              = 26.20  # Windows 365 Entreprise 2 vCPU, 4 Go, 64 Go
-    'CPC_E_2C_4GB_128GB'                             = 29.00  # Windows 365 Entreprise 2 vCPU, 4 Go, 128 Go
-    'CPC_E_2C_4GB_256GB'                             = 37.40  # Windows 365 Entreprise 2 vCPU, 4 Go, 256 Go
-    'CPC_E_2C_8GB_128GB'                             = 38.40  # Windows 365 Entreprise 2 vCPU, 8 Go, 128 Go
-    'CPC_E_2C_8GB_256GB'                             = 46.80  # Windows 365 Entreprise 2 vCPU, 8 Go, 256 Go
-    'CPC_E_4C_16GB_128GB'                            = 61.80  # Windows 365 Entreprise 4 vCPU, 16 Go, 128 Go
-    'CPC_E_4C_16GB_256GB'                            = 70.20  # Windows 365 Entreprise 4 vCPU, 16 Go, 256 Go
-    'CPC_E_4C_16GB_512GB'                            = 94.50  # Windows 365 Entreprise 4 vCPU, 16 Go, 512 Go
-    'CPC_E_8C_32GB_128GB'                            = 115.10 # Windows 365 Entreprise 8 vCPU, 32 Go, 128 Go
-    'CPC_E_8C_32GB_256GB'                            = 123.50 # Windows 365 Entreprise 8 vCPU, 32 Go, 256 Go
-    'CPC_E_8C_32GB_512GB'                            = 147.90 # Windows 365 Entreprise 8 vCPU, 32 Go, 512 Go
-}
-
-# Licences gratuites ou d'essai (coût nul, non associatives)
-$SkusGratuits = @(
-    'FLOW_FREE'                # Microsoft Power Automate Free
-    'PHONESYSTEM_VIRTUALUSER'  # Microsoft Teams Phone Resource Account
-    'NONPROFIT_PORTAL'         # Nonprofit Portal
-    'POWER_BI_STANDARD'        # Microsoft Fabric (Free)
-    'POWERAPPS_VIRAL'          # Microsoft Power Apps Plan 2 Trial
-    'CCIBOTS_PRIVPREV_VIRAL'   # Microsoft Copilot Studio Viral Trial
-    'Microsoft_Teams_Rooms_Basic'                              # Salles Microsoft Teams Basique
-    'Microsoft_Teams_Rooms_Basic_without_Audio_Conferencing'   # Salles Microsoft Teams Basique sans audioconférence
-)
-
-# Tarifs associatifs Microsoft France (« tarification Personnel d'association »), mêmes conditions
-$PrixAssociatifs = @{
-    'O365_BUSINESS_ESSENTIALS' = 0      # Business Basic : subvention, gratuit jusqu'à 300 utilisateurs
-    'SMB_BUSINESS_ESSENTIALS'  = 0
-    'O365_BUSINESS_PREMIUM'    = 3.03   # Business Standard
-    'SMB_BUSINESS_PREMIUM'     = 3.03
-    'SPB'                      = 4.77   # Business Premium
-}
+# Dossiers peu consultés où un attaquant cache les mails (noms français et anglais)
+$MotifDossiersCaches = '(?i)RSS|Flux RSS|Archive|Historique des conversations|Conversation History|Deleted Items|Éléments supprimés|Elements supprimes|Junk|Courrier indésirable|Courrier indesirable|Notes|Brouillons|Drafts|Outbox|Boîte d.envoi'
+# Mots-clés financiers recherchés dans les conditions des règles
+$MotifMotsFinanciers = '(?i)virement|\brib\b|iban|\bbic\b|swift|facture|paiement|règlement|reglement|banque|bancaire|invoice|payment|wire|bank|transfer|remittance'
 
 # ---------------------------------------------------------------------------------------------
 # Fonctions
@@ -185,581 +89,460 @@ function Confirm-Module {
     Import-Module -Name $Name -ErrorAction Stop
 }
 
-function Invoke-GraphCollection {
-    param([Parameter(Mandatory = $true)][string]$Uri)
-
-    $resultats = [System.Collections.Generic.List[object]]::new()
-    $suivant = $Uri
-    while ($suivant) {
-        $reponse = Invoke-MgGraphRequest -Method GET -Uri $suivant -OutputType Hashtable -ErrorAction Stop
-        foreach ($element in @($reponse['value'])) {
-            if ($null -ne $element) { $resultats.Add($element) }
+# Extrait les adresses d'une liste de destinataires de règle ("Nom" [SMTP:x@y], [EX:/o=...], x@y)
+function Get-Destinataires {
+    param([object[]]$Valeurs)
+    foreach ($valeur in @($Valeurs)) {
+        if ($null -eq $valeur) { continue }
+        $texte = [string]$valeur
+        if (-not $texte) { continue }
+        $smtp = [regex]::Match($texte, '(?i)SMTP:([^\]\s]+)')
+        if ($smtp.Success) {
+            [pscustomobject]@{ Adresse = $smtp.Groups[1].Value.ToLowerInvariant(); Interne = $null }
+        } elseif ($texte -match '(?i)\[EX:') {
+            # Destinataire de l'annuaire Exchange : interne à l'organisation
+            $nom = ($texte -replace '\s*\[EX:.*$', '').Trim('" ')
+            [pscustomobject]@{ Adresse = $(if ($nom) { $nom } else { 'destinataire interne' }); Interne = $true }
+        } else {
+            $mail = [regex]::Match($texte, '[\w\.\-+'']+@[\w\.\-]+')
+            if ($mail.Success) { [pscustomobject]@{ Adresse = $mail.Value.ToLowerInvariant(); Interne = $null } }
+            else { [pscustomobject]@{ Adresse = $texte; Interne = $null } }
         }
-        $suivant = $reponse['@odata.nextLink']
     }
-    return , $resultats
 }
 
-function Get-RapportGraph {
-    param([Parameter(Mandatory = $true)][string]$Rapport)
+function Test-AdresseExterne {
+    param([string]$Adresse, [string[]]$Domaines)
+    if ($Adresse -notmatch '@') { return $false }
+    $domaine = ($Adresse -split '@')[-1].ToLowerInvariant()
+    foreach ($d in $Domaines) {
+        if ($d.StartsWith('*.')) {
+            if ($domaine.EndsWith($d.Substring(1))) { return $false }
+        } elseif ($domaine -eq $d) {
+            return $false
+        }
+    }
+    return $true
+}
 
-    $fichier = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ('licences_{0}.csv' -f [guid]::NewGuid().ToString('N'))
+# ---------------------------------------------------------------------------------------------
+# Lecture parallèle des règles (au-delà de $SeuilParallele boîtes)
+# $NbFilsMax fils au départ ; dès que Microsoft limite les requêtes, on retire 2 fils (30 s mini
+# entre deux baisses) jusqu'à 1. Les boîtes refusées pour limitation sont remises dans la file.
+# ---------------------------------------------------------------------------------------------
+$SeuilParallele = 300
+$NbFilsMax = 12
+$ClientExchange = 'fb78d390-0c51-40cd-8e17-fdbfab77341b'   # application publique Microsoft utilisée par le module Exchange Online
+$PorteeExchange = [string[]]@('https://outlook.office365.com/.default')
+
+function Wait-Tache {
+    param($Tache)
+    while (-not $Tache.IsCompleted) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 100
+    }
+    return $Tache.GetAwaiter().GetResult()
+}
+
+function Get-ClientMsal {
+    if (-not ('Microsoft.Identity.Client.PublicClientApplicationBuilder' -as [type])) {
+        $base = (Get-Module -Name ExchangeOnlineManagement).ModuleBase
+        $dll = Get-ChildItem -LiteralPath $base -Recurse -Filter 'Microsoft.Identity.Client.dll' -ErrorAction SilentlyContinue |
+            Sort-Object -Property @{ Expression = { $_.FullName -match 'netCore' } } -Descending | Select-Object -First 1
+        if (-not $dll) { throw 'bibliothèque d''authentification introuvable dans le module Exchange Online' }
+        Add-Type -LiteralPath $dll.FullName
+    }
+    return [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($ClientExchange).
+        WithAuthority('https://login.microsoftonline.com/organizations').
+        WithRedirectUri('http://localhost').Build()
+}
+
+# Code exécuté par chaque fil : sa propre session Exchange (par jeton), puis lecture des boîtes de la file
+$script:TravailleurExchange = {
+    param($Etat, $Index, $File, $Sorties, $Journal)
+    $ErrorActionPreference = 'Stop'
+    $motifLimite = '(?i)throttl|too many|\b429\b|server ?busy|budget|micro ?delay|concurren|limite'
     try {
-        Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/reports/$Rapport" -OutputFilePath $fichier -ErrorAction Stop
-        return @(Import-Csv -LiteralPath $fichier -Encoding UTF8)
+        Import-Module -Name ExchangeOnlineManagement -ErrorAction Stop
+    } catch {
+        $Journal.Enqueue("Fil $($Index + 1) : module Exchange Online non chargé, fil arrêté.")
+        return
+    }
+    $versionConnectee = 0
+    $echecsConnexion = 0
+    while ($true) {
+        if ($Index -ge $Etat.Limite) { break }    # fil retiré par la dégradation
+        if ($versionConnectee -ne $Etat.VersionJeton) {
+            try {
+                Connect-ExchangeOnline -AccessToken $Etat.Jeton -Organization $Etat.Organisation -ShowBanner:$false `
+                    -CommandName Get-InboxRule -SkipLoadingFormatData -ErrorAction Stop | Out-Null
+                $versionConnectee = $Etat.VersionJeton
+                $echecsConnexion = 0
+            } catch {
+                $echecsConnexion++
+                if ($_.Exception.Message -match $motifLimite) {
+                    $Etat.Limitations = $Etat.Limitations + 1
+                    Start-Sleep -Seconds 30
+                    continue
+                }
+                if ($echecsConnexion -ge 3) {
+                    $Journal.Enqueue("Fil $($Index + 1) : connexion impossible ($($_.Exception.Message)), fil arrêté.")
+                    break
+                }
+                Start-Sleep -Seconds 5
+                continue
+            }
+        }
+        $boite = $null
+        if (-not $File.TryDequeue([ref]$boite)) { break }
+        try {
+            $regles = $null
+            if ($Etat.Masquees) {
+                try {
+                    $regles = @(Get-InboxRule -Mailbox $boite -IncludeHidden -ErrorAction Stop -WarningAction SilentlyContinue)
+                } catch [System.Management.Automation.ParameterBindingException] {
+                    $Etat.Masquees = $false
+                }
+            }
+            if ($null -eq $regles) { $regles = @(Get-InboxRule -Mailbox $boite -ErrorAction Stop -WarningAction SilentlyContinue) }
+            $Sorties.Enqueue([pscustomobject]@{ Boite = $boite; Regles = $regles; Erreur = $null })
+        } catch {
+            $message = $_.Exception.Message
+            if ($message -match $motifLimite) {
+                $File.Enqueue($boite)                 # remise dans la file
+                $Etat.Limitations = $Etat.Limitations + 1
+                Start-Sleep -Seconds 30
+            } elseif ($message -match '(?i)\b401\b|unauthori|expired|expir') {
+                $File.Enqueue($boite)
+                $versionConnectee = 0                 # reconnexion avec le jeton courant
+                Start-Sleep -Seconds 10
+            } else {
+                $Sorties.Enqueue([pscustomobject]@{ Boite = $boite; Regles = $null; Erreur = $message })
+            }
+        }
+    }
+}
+
+# Renvoie les boîtes non lues (à traiter ensuite boîte par boîte). Appelée depuis Invoke-ControleTransferts.
+function Invoke-LectureParallele {
+    param([string[]]$Boites, [string]$Organisation, [hashtable]$EtatLecture, [hashtable]$Compteurs, [int]$Total)
+
+    if (-not $Organisation) {
+        Write-Log 'Domaine initial du tenant introuvable : lecture boîte par boîte.' 'WARN'
+        return $Boites
+    }
+    try {
+        $msal = Get-ClientMsal
+        Write-Log "Plus de $SeuilParallele boîtes : lecture en parallèle sur $NbFilsMax fils." 'WARN'
+        Write-Log 'Une seconde fenêtre de connexion Microsoft va s''ouvrir : choisissez le même compte. Aucune autorisation n''est à cocher.' 'WARN'
+        $jeton = Wait-Tache ($msal.AcquireTokenInteractive($PorteeExchange).WithPrompt([Microsoft.Identity.Client.Prompt]::SelectAccount).ExecuteAsync())
+        $form.Activate()
+    } catch {
+        Write-Log "Lecture en parallèle impossible ($($_.Exception.Message)) : lecture boîte par boîte." 'WARN'
+        return $Boites
+    }
+
+    $etat = [hashtable]::Synchronized(@{
+        Jeton = $jeton.AccessToken; VersionJeton = 1; Limite = $NbFilsMax; Limitations = 0
+        Masquees = $EtatLecture.Masquees; Organisation = $Organisation
+    })
+    $file = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    foreach ($b in $Boites) { $file.Enqueue($b) }
+    $sorties = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $journal = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+
+    $vider = {
+        $ligne = $null
+        while ($journal.TryDequeue([ref]$ligne)) { Write-Log $ligne 'WARN' }
+        $sortie = $null
+        while ($sorties.TryDequeue([ref]$sortie)) {
+            $Compteurs.Faites++
+            if ($sortie.Erreur) {
+                $Compteurs.Erreurs++
+                Write-Log "$($sortie.Boite) : règles illisibles ($($sortie.Erreur))" 'WARN'
+            } else {
+                Add-ConstatsRegles -AdresseBoite $sortie.Boite -Regles $sortie.Regles
+            }
+        }
+    }
+
+    $pool = [runspacefactory]::CreateRunspacePool(1, $NbFilsMax)
+    $pool.Open()
+    $travailleurs = @()
+    try {
+        for ($i = 0; $i -lt $NbFilsMax; $i++) {
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($script:TravailleurExchange).AddArgument($etat).AddArgument($i).AddArgument($file).AddArgument($sorties).AddArgument($journal)
+            $travailleurs += [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+        }
+        Write-Log "$NbFilsMax fils de lecture démarrés."
+
+        $expiration = $jeton.ExpiresOn.UtcDateTime
+        $limitationsVues = 0
+        $derniereBaisse = [datetime]::MinValue
+        while (@($travailleurs | Where-Object { -not $_.Handle.IsCompleted }).Count -gt 0) {
+            & $vider
+            Set-Progression ([int](15 + 80 * $Compteurs.Faites / [Math]::Max(1, $Total))) "Boîtes lues : $($Compteurs.Faites) / $Total  ·  $($etat.Limite) fil(s)"
+
+            # Dégradation : -2 fils à chaque limitation Microsoft, 30 s minimum entre deux baisses, jusqu'à 1
+            if ($etat.Limitations -gt $limitationsVues) {
+                $limitationsVues = $etat.Limitations
+                if ($etat.Limite -gt 1 -and ((Get-Date) - $derniereBaisse).TotalSeconds -ge 30) {
+                    $etat.Limite = [Math]::Max(1, $etat.Limite - 2)
+                    $derniereBaisse = Get-Date
+                    Write-Log "Limite Microsoft atteinte : passage à $($etat.Limite) fil(s)." 'WARN'
+                }
+            }
+
+            # Renouvellement du jeton 10 min avant expiration (les fils se reconnectent d'eux-mêmes)
+            if ($expiration -lt (Get-Date).ToUniversalTime().AddMinutes(10)) {
+                try {
+                    $jeton = Wait-Tache ($msal.AcquireTokenSilent($PorteeExchange, $jeton.Account).ExecuteAsync())
+                    $etat.Jeton = $jeton.AccessToken
+                    $etat.VersionJeton = $etat.VersionJeton + 1
+                    $expiration = $jeton.ExpiresOn.UtcDateTime
+                    Write-Log 'Jeton Exchange renouvelé.'
+                } catch {
+                    Write-Log "Renouvellement du jeton impossible : $($_.Exception.Message)" 'WARN'
+                    $expiration = (Get-Date).ToUniversalTime().AddMinutes(30)
+                }
+            }
+            Start-Sleep -Milliseconds 300
+        }
+        & $vider
     } finally {
-        if (Test-Path -LiteralPath $fichier) { Remove-Item -LiteralPath $fichier -Force -ErrorAction SilentlyContinue }
+        foreach ($t in $travailleurs) {
+            try { [void]$t.PS.EndInvoke($t.Handle) } catch { }
+            $t.PS.Dispose()
+        }
+        $pool.Close()
+        $pool.Dispose()
     }
-}
 
-function ConvertTo-DateUtc {
-    param($Valeur)
-
-    if ($null -eq $Valeur) { return $null }
-    if ($Valeur -is [datetime]) { return $Valeur.ToUniversalTime() }
-    if ([string]::IsNullOrWhiteSpace([string]$Valeur)) { return $null }
-    $date = [datetime]::MinValue
-    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
-    if ([datetime]::TryParse([string]$Valeur, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$date)) {
-        return $date
-    }
-    return $null
-}
-
-function Get-DatePlusRecente {
-    param([object[]]$Dates)
-
-    $valides = @($Dates | Where-Object { $null -ne $_ })
-    if ($valides.Count -eq 0) { return $null }
-    return ($valides | Sort-Object -Descending | Select-Object -First 1)
-}
-
-function Get-TexteHtml {
-    param($Texte)
-    return [System.Net.WebUtility]::HtmlEncode([string]$Texte)
-}
-
-function Format-Euro {
-    param([double]$Montant)
-    return ($Montant.ToString('N2', $CultureFr) + ' €')
-}
-
-function Format-Date {
-    param($Date)
-    if ($null -eq $Date) { return '—' }
-    return $Date.ToLocalTime().ToString('dd/MM/yyyy', $CultureFr)
+    $EtatLecture.Masquees = $etat.Masquees
+    if (-not $etat.Masquees) { Write-Log 'Le module ne permet pas de lister les règles masquées : seules les règles visibles sont contrôlées.' 'WARN' }
+    $restantes = [System.Collections.Generic.List[string]]::new()
+    $b = $null
+    while ($file.TryDequeue([ref]$b)) { $restantes.Add($b) }
+    if ($restantes.Count -gt 0) { Write-Log "$($restantes.Count) boîte(s) non lue(s) en parallèle : lecture boîte par boîte." 'WARN' }
+    return , $restantes.ToArray()
 }
 
 # ---------------------------------------------------------------------------------------------
-# Analyse complète (appelée par le bouton de l'interface, une fois connecté)
+# Contrôle complet (appelé par le bouton de l'interface)
 # ---------------------------------------------------------------------------------------------
-function Invoke-AnalyseLicences {
-    param([bool]$Association, [string]$DossierRapport)
+function Invoke-ControleTransferts {
+    param([string]$Dossier)
 
+    $constats = [System.Collections.Generic.List[object]]::new()
+    $ajouter = {
+        param($Gravite, $Boite, $Type, $Regle, $Activee, $Action, $Destinataires, $Externe, $DossierCible, $MotsCles, $Raison, $Identite)
+        $constats.Add([pscustomobject][ordered]@{
+            'Gravité'          = $Gravite
+            'Boîte'            = $Boite
+            'Type'             = $Type
+            'Règle'            = $Regle
+            'Activée'          = $Activee
+            'Action'           = $Action
+            'Destinataires'    = $Destinataires
+            'Externe'          = $Externe
+            'Dossier cible'    = $DossierCible
+            'Mots-clés'        = $MotsCles
+            'Raison'           = $Raison
+            'Identifiant'      = $Identite
+        })
+    }
 
-    # -----------------------------------------------------------------------------------------
-    # Collecte
-    # -----------------------------------------------------------------------------------------
-    $organisation = (Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization' -OutputType Hashtable)['value'][0]
-    $nomTenant = [string]$organisation['displayName']
-    Write-Log "Tenant : $nomTenant" 'INFO'
+    Set-Progression 8 'Lecture de l''organisation'
+    $organisation = Get-OrganizationConfig
+    $nomTenant = if ($organisation.DisplayName) { [string]$organisation.DisplayName } else { [string]$organisation.Name }
+    Write-Log "Organisation : $nomTenant"
 
-    Set-Progression 15 'Lecture du tenant'
-    # Noms commerciaux des licences (table publique Microsoft) - facultatif
-    $nomsProduits = @{}
+    $domaines = @(Get-AcceptedDomain | ForEach-Object { ([string]$_.DomainName).ToLowerInvariant() })
+    Write-Log "Domaines acceptés : $($domaines -join ', ')"
+    $initiaux = @(Get-AcceptedDomain | Where-Object { $_.InitialDomain } | ForEach-Object { [string]$_.DomainName })
+    $domaineInitial = if ($initiaux.Count -gt 0) { $initiaux[0] } else { @($domaines | Where-Object { $_ -match '\.onmicrosoft\.com$' -and $_ -notmatch '\.mail\.onmicrosoft\.com$' })[0] }
+
+    # Stratégies anti-spam sortantes : le transfert externe automatique doit rester bloqué
+    Set-Progression 12 'Stratégies anti-spam sortantes'
+    $transfertAutorise = $false
     try {
-        $urlTable = 'https://download.microsoft.com/download/e/3/e/e3e9faf2-f28b-490a-9ada-c6089a1fc5b0/Product%20names%20and%20service%20plan%20identifiers%20for%20licensing.csv'
-        $contenu = (Invoke-WebRequest -Uri $urlTable -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop).Content
-        if ($contenu -is [byte[]]) { $contenu = [System.Text.Encoding]::UTF8.GetString($contenu) }
-        $tableProduits = $contenu.TrimStart([char]0xFEFF) | ConvertFrom-Csv
-        foreach ($ligne in $tableProduits) {
-            $code = ([string]$ligne.String_Id).Trim()
-            if ($code -and -not $nomsProduits.ContainsKey($code)) { $nomsProduits[$code] = ([string]$ligne.Product_Display_Name).Trim() }
-        }
-    } catch {
-        Write-Log 'Table des noms de licences indisponible : les codes techniques seront affichés.' 'WARN'
-    }
-
-    # Abonnements et prix applicables
-    Set-Progression 25 'Lecture des abonnements'
-    Write-Log 'Lecture des abonnements...' 'INFO'
-    $skus = Invoke-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/subscribedSkus'
-    $skuParId = @{}
-    foreach ($sku in $skus) {
-        $code = [string]$sku['skuPartNumber']
-        $estGratuite = $code -in $SkusGratuits
-        $detecteAssociatif = (-not $estGratuite) -and ($code -match '(?i)nonprofit|non_profit|donation')
-        $associatif = $detecteAssociatif -or ($Association -and $PrixAssociatifs.ContainsKey($code))
-        $prix = $null
-        $sourcePrix = ''
-        if ($PrixLicences.ContainsKey($code)) {
-            $prix = [double]$PrixLicences[$code]; $sourcePrix = 'Prix personnalisé'
-        } elseif ($estGratuite) {
-            $prix = 0; $sourcePrix = 'Gratuite'
-        } elseif ($detecteAssociatif -and $code -match '(?i)donation') {
-            $prix = 0; $sourcePrix = 'Don associatif'
-        } elseif ($Association -and $PrixAssociatifs.ContainsKey($code)) {
-            $prix = [double]$PrixAssociatifs[$code]; $sourcePrix = 'Tarif associatif'
-        } elseif ($PrixPublics.ContainsKey($code)) {
-            $prix = [double]$PrixPublics[$code]; $sourcePrix = 'Prix public'
-        }
-        $nom = if ($nomsProduits.ContainsKey($code)) { $nomsProduits[$code] } else { $code }
-        $skuParId[[string]$sku['skuId']] = [pscustomobject]@{
-            SkuId      = [string]$sku['skuId']
-            Code       = $code
-            Nom        = $nom
-            Prix       = $prix
-            SourcePrix = $sourcePrix
-            Associatif = [bool]$associatif
-            Gratuit    = [bool]($null -ne $prix -and $prix -eq 0)
-            Statut     = [string]$sku['capabilityStatus']
-            Total      = [int]$sku['prepaidUnits']['enabled']
-            Attribuees = [int]$sku['consumedUnits']
-            AppliqueA  = [string]$sku['appliesTo']
-        }
-    }
-
-    # Comptes et activité
-    Set-Progression 40 'Lecture des comptes'
-    Write-Log 'Lecture des comptes...' 'INFO'
-    $champs = 'id,displayName,userPrincipalName,accountEnabled,createdDateTime,userType,assignedLicenses,licenseAssignmentStates'
-    $modeActivite = 'Connexions'
-    try {
-        $utilisateurs = Invoke-GraphCollection -Uri "https://graph.microsoft.com/v1.0/users?`$select=$champs,signInActivity&`$top=120"
-    } catch {
-        $detailErreur = [string]$_.Exception.Message + ' ' + [string]$_.ErrorDetails
-        if ($detailErreur -match 'Premium|NonPremium') {
-            Write-Log "Pas de licence Microsoft Entra ID P1 : repli sur le rapport d'activité Microsoft 365." 'WARN'
-            $modeActivite = 'Rapports'
-            $utilisateurs = Invoke-GraphCollection -Uri "https://graph.microsoft.com/v1.0/users?`$select=$champs&`$top=999"
-        } else {
-            throw
-        }
-    }
-    $licencies = @($utilisateurs | Where-Object { @($_['assignedLicenses']).Count -gt 0 })
-
-    # Repli : rapport d'activité Microsoft 365 (180 jours)
-    $activiteRapport = @{}
-    $rapportAnonymise = $false
-    if ($modeActivite -eq 'Rapports') {
-        Write-Log "Lecture du rapport d'activité Microsoft 365 (180 jours)..." 'INFO'
-        $lignesActivite = Get-RapportGraph -Rapport "getOffice365ActiveUserDetail(period='D180')"
-        foreach ($ligne in $lignesActivite) {
-            $upnRapport = ([string]$ligne.'User Principal Name').ToLowerInvariant()
-            if (-not $upnRapport) { continue }
-            $dates = foreach ($propriete in $ligne.PSObject.Properties) {
-                if ($propriete.Name -like '*Last Activity Date') { ConvertTo-DateUtc -Valeur $propriete.Value }
+        foreach ($strategie in @(Get-HostedOutboundSpamFilterPolicy)) {
+            $mode = [string]$strategie.AutoForwardingMode
+            if ($mode -eq 'On') {
+                $transfertAutorise = $true
+                & $ajouter 'Élevée' '(tenant)' 'Stratégie anti-spam sortante' ([string]$strategie.Name) '' 'Transfert externe automatique : On' '' '' '' '' 'Le transfert automatique vers l''extérieur est autorisé par cette stratégie (à appliquer seulement à des exceptions documentées).' ([string]$strategie.Identity)
+                Write-Log "Stratégie « $($strategie.Name) » : transfert externe automatique AUTORISÉ." 'WARN'
+            } else {
+                Write-Log "Stratégie « $($strategie.Name) » : transfert externe automatique $mode (bloqué)."
             }
-            $activiteRapport[$upnRapport] = Get-DatePlusRecente -Dates @($dates)
         }
-        $correspondances = @($licencies | Where-Object { $activiteRapport.ContainsKey(([string]$_['userPrincipalName']).ToLowerInvariant()) }).Count
-        if ($lignesActivite.Count -gt 0 -and $correspondances -eq 0) { $rapportAnonymise = $true }
+    } catch {
+        Write-Log "Stratégies anti-spam sortantes illisibles avec ce compte : $($_.Exception.Message)" 'WARN'
     }
 
-    Set-Progression 60 'Lecture des boîtes aux lettres'
-    Write-Log 'Lecture du rapport des boîtes aux lettres...' 'INFO'
-    # Boîtes partagées et ressources licenciées (rapport d'utilisation des boîtes aux lettres)
-    $boitesPartagees = @{}
-    $noteBoites = ''
-    try {
-        $lignesBoites = Get-RapportGraph -Rapport "getMailboxUsageDetail(period='D7')"
-        foreach ($ligne in $lignesBoites) {
-            $type = [string]$ligne.'Recipient Type'
-            if ($type -in @('Shared', 'Room', 'Equipment')) {
-                $octets = 0.0
-                [double]::TryParse([string]$ligne.'Storage Used (Byte)', [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$octets) | Out-Null
-                $boitesPartagees[([string]$ligne.'User Principal Name').ToLowerInvariant()] = [pscustomobject]@{
-                    Type    = $type
-                    TailleGo = [math]::Round($octets / 1GB, 1)
-                    Archive = ([string]$ligne.'Has Archive' -eq 'True')
+    Set-Progression 15 'Liste des boîtes aux lettres'
+    $boites = @(Get-EXOMailbox -ResultSize Unlimited -RecipientTypeDetails UserMailbox, SharedMailbox `
+        -Properties ForwardingSmtpAddress, ForwardingAddress, DeliverToMailboxAndForward, RecipientTypeDetails)
+    Write-Log "$($boites.Count) boîte(s) à contrôler (environ une seconde par boîte ; lecture en parallèle au-delà de $SeuilParallele boîtes)."
+
+    $etatLecture = @{ Masquees = $true }
+    $compteurs = @{ Erreurs = 0; Faites = 0 }
+
+    # --- 1. Transferts au niveau de la boîte (déjà lus avec la liste des boîtes)
+    foreach ($boite in $boites) {
+        $adresseBoite = [string]$boite.PrimarySmtpAddress
+        # --- Transfert au niveau de la boîte
+        $suite = if ($boite.DeliverToMailboxAndForward) { 'copie conservée dans la boîte' } else { 'mails NON conservés dans la boîte' }
+        if ($boite.ForwardingSmtpAddress) {
+            $cible = ([string]$boite.ForwardingSmtpAddress -replace '(?i)^smtp:', '').ToLowerInvariant()
+            $externe = Test-AdresseExterne -Adresse $cible -Domaines $domaines
+            $gravite = if ($externe) { 'Critique' } else { 'Moyenne' }
+            & $ajouter $gravite $adresseBoite 'Transfert de la boîte' '' 'Oui' "Transfert (ForwardingSmtpAddress), $suite" $cible $(if ($externe) { 'Oui' } else { 'Non' }) '' '' $(if ($externe) { 'Tous les mails de la boîte partent vers une adresse extérieure.' } else { 'Transfert vers une adresse interne.' }) ''
+            Write-Log "$adresseBoite : transfert de boîte vers $cible" $(if ($externe) { 'ERROR' } else { 'WARN' })
+        }
+        if ($boite.ForwardingAddress) {
+            $cible = [string]$boite.ForwardingAddress
+            $externe = $false
+            try {
+                $destinataire = Get-EXORecipient -Identity $cible -Properties ExternalEmailAddress, PrimarySmtpAddress, RecipientTypeDetails -ErrorAction Stop
+                if ($destinataire.ExternalEmailAddress) {
+                    $cible = ([string]$destinataire.ExternalEmailAddress -replace '(?i)^smtp:', '').ToLowerInvariant()
+                    $externe = Test-AdresseExterne -Adresse $cible -Domaines $domaines
+                } elseif ($destinataire.PrimarySmtpAddress) {
+                    $cible = ([string]$destinataire.PrimarySmtpAddress).ToLowerInvariant()
+                }
+            } catch {
+                Write-Log "$adresseBoite : destinataire de transfert « $cible » introuvable." 'WARN'
+            }
+            $gravite = if ($externe) { 'Critique' } else { 'Moyenne' }
+            & $ajouter $gravite $adresseBoite 'Transfert de la boîte' '' 'Oui' "Transfert (ForwardingAddress), $suite" $cible $(if ($externe) { 'Oui' } else { 'Non' }) '' '' $(if ($externe) { 'Tous les mails de la boîte partent vers un contact extérieur.' } else { 'Transfert vers un destinataire interne.' }) ''
+            Write-Log "$adresseBoite : transfert de boîte vers $cible" $(if ($externe) { 'ERROR' } else { 'WARN' })
+        }
+    }
+
+    # --- 2. Règles de boîte de réception (analyse commune aux lectures séquentielle et parallèle)
+    function Add-ConstatsRegles {
+        param([string]$AdresseBoite, [object[]]$Regles)
+        foreach ($regle in $Regles) {
+        $nomRegle = [string]$regle.Name
+        $transferts = @(Get-Destinataires -Valeurs (@($regle.ForwardTo) + @($regle.RedirectTo) + @($regle.ForwardAsAttachmentTo)))
+        $supprime = [bool]$regle.DeleteMessage -or [bool]$regle.SoftDeleteMessage
+        $dossierCible = [string]$regle.MoveToFolder
+        $dossierCache = $dossierCible -and ($dossierCible -match $MotifDossiersCaches)
+        $conditions = (@($regle.SubjectContainsWords) + @($regle.BodyContainsWords) + @($regle.SubjectOrBodyContainsWords) + @($regle.FromAddressContainsWords) | Where-Object { $_ }) -join ', '
+        $motsFinanciers = $conditions -and ($conditions -match $MotifMotsFinanciers)
+        $nomSuspect = ($nomRegle.Trim().Length -le 2) -or ($nomRegle -notmatch '[\p{L}\p{N}]')
+        $masquee = ($regle.PSObject.Properties.Name -contains 'Hidden' -and [bool]$regle.Hidden) -or
+                   ($regle.PSObject.Properties.Name -contains 'IsHidden' -and [bool]$regle.IsHidden)
+
+        # Ne retenir que les règles qui transfèrent, suppriment ou cachent
+        if ($transferts.Count -eq 0 -and -not $supprime -and -not $dossierCache) { continue }
+
+        $actions = @()
+        if (@($regle.ForwardTo).Count -gt 0 -and $regle.ForwardTo) { $actions += 'Transfert' }
+        if (@($regle.RedirectTo).Count -gt 0 -and $regle.RedirectTo) { $actions += 'Redirection' }
+        if (@($regle.ForwardAsAttachmentTo).Count -gt 0 -and $regle.ForwardAsAttachmentTo) { $actions += 'Transfert en pièce jointe' }
+        if ($supprime) { $actions += 'Suppression' }
+        if ($dossierCible) { $actions += 'Déplacement' }
+        if ([bool]$regle.MarkAsRead) { $actions += 'Marqué comme lu' }
+
+        $externes = @($transferts | Where-Object { $_.Interne -ne $true -and (Test-AdresseExterne -Adresse $_.Adresse -Domaines $domaines) })
+        $raisons = @()
+        if ($externes.Count -gt 0) { $raisons += 'transfert vers l''extérieur' }
+        elseif ($transferts.Count -gt 0) { $raisons += 'transfert interne' }
+        if ($supprime) { $raisons += 'supprime des mails' }
+        if ($dossierCache) { $raisons += 'cache des mails dans un dossier peu consulté' }
+        if ($motsFinanciers) { $raisons += 'cible des mots-clés financiers' }
+        if ($nomSuspect) { $raisons += 'nom vide ou réduit à un signe' }
+        if ($masquee) { $raisons += 'règle masquée' }
+
+        $gravite = if ($externes.Count -gt 0) {
+            'Critique'
+        } elseif ($supprime -or $dossierCache -or $motsFinanciers -or $nomSuspect -or $masquee) {
+            # Une règle qui supprime ou cache des mails est suspecte en soi, mots-clés financiers ou non
+            'Élevée'
+        } else {
+            'Moyenne'
+        }
+
+        & $ajouter $gravite $AdresseBoite 'Règle de boîte de réception' $nomRegle $(if ($regle.Enabled) { 'Oui' } else { 'Non' }) `
+            ($actions -join ', ') (($transferts | ForEach-Object { $_.Adresse }) -join ', ') $(if ($externes.Count -gt 0) { 'Oui' } elseif ($transferts.Count -gt 0) { 'Non' } else { '' }) `
+            $dossierCible $conditions (($raisons -join ', ').Substring(0, 1).ToUpper() + ($raisons -join ', ').Substring(1)) ([string]$regle.Identity)
+        $niveau = if ($gravite -eq 'Critique') { 'ERROR' } else { 'WARN' }
+        Write-Log "$AdresseBoite : règle « $nomRegle » ($gravite) : $($raisons -join ', ')" $niveau
+    }
+    }
+
+    $restantes = @($boites | ForEach-Object { [string]$_.PrimarySmtpAddress })
+    if ($restantes.Count -gt $SeuilParallele) {
+        $restantes = @(Invoke-LectureParallele -Boites $restantes -Organisation $domaineInitial -EtatLecture $etatLecture -Compteurs $compteurs -Total $boites.Count)
+    }
+
+    # Lecture boîte par boîte (cas général, et boîtes restantes après la lecture parallèle)
+    foreach ($adresseBoite in $restantes) {
+        $compteurs.Faites++
+        Set-Progression ([int](15 + 80 * $compteurs.Faites / [Math]::Max(1, $boites.Count))) "Boîte $($compteurs.Faites) / $($boites.Count) : $adresseBoite"
+        $regles = $null
+        try {
+            if ($etatLecture.Masquees) {
+                try {
+                    $regles = @(Get-InboxRule -Mailbox $adresseBoite -IncludeHidden -ErrorAction Stop -WarningAction SilentlyContinue)
+                } catch [System.Management.Automation.ParameterBindingException] {
+                    $etatLecture.Masquees = $false
+                    Write-Log 'Le module ne permet pas de lister les règles masquées : seules les règles visibles sont contrôlées.' 'WARN'
                 }
             }
-        }
-    } catch {
-        $noteBoites = "Le rapport d'utilisation des boîtes aux lettres n'a pas pu être lu : les boîtes partagées licenciées ne sont pas distinguées."
-    }
-
-    # -----------------------------------------------------------------------------------------
-    # Analyse
-    # -----------------------------------------------------------------------------------------
-    Set-Progression 75 'Analyse des comptes'
-    Write-Log 'Analyse des comptes et des licences...' 'INFO'
-    $maintenant = (Get-Date).ToUniversalTime()
-    $limite = $maintenant.AddDays(-$JoursInactivite)
-    $libelleSansActivite = if ($modeActivite -eq 'Connexions') { 'Jamais connecté' } else { 'Aucune activité sur 180 jours' }
-    $libelles = @{
-        Bloque               = 'Compte bloqué'
-        Inactif              = "Inactif depuis plus de $JoursInactivite jours"
-        JamaisConnecte       = $libelleSansActivite
-        RecentJamaisConnecte = "Créé il y a moins de $JoursInactivite jours, jamais connecté"
-        Inconnu              = 'Activité inconnue'
-        BoitePartagee        = 'Boîte partagée ou ressource'
-        Actif                = 'Actif'
-    }
-
-    $comptes = foreach ($utilisateur in $licencies) {
-        $upn = [string]$utilisateur['userPrincipalName']
-        $cle = $upn.ToLowerInvariant()
-        $creation = ConvertTo-DateUtc -Valeur $utilisateur['createdDateTime']
-
-        $activiteConnue = $true
-        $derniere = $null
-        if ($modeActivite -eq 'Connexions') {
-            $connexions = $utilisateur['signInActivity']
-            if ($connexions) {
-                $derniere = ConvertTo-DateUtc -Valeur $connexions['lastSuccessfulSignInDateTime']
-                if (-not $derniere) {
-                    $derniere = Get-DatePlusRecente -Dates @(
-                        (ConvertTo-DateUtc -Valeur $connexions['lastSignInDateTime']),
-                        (ConvertTo-DateUtc -Valeur $connexions['lastNonInteractiveSignInDateTime'])
-                    )
-                }
+            if ($null -eq $regles) {
+                $regles = @(Get-InboxRule -Mailbox $adresseBoite -ErrorAction Stop -WarningAction SilentlyContinue)
             }
-        } else {
-            $activiteConnue = (-not $rapportAnonymise) -and $activiteRapport.ContainsKey($cle)
-            if ($activiteConnue) { $derniere = $activiteRapport[$cle] }
+        } catch {
+            $compteurs.Erreurs++
+            Write-Log "$adresseBoite : règles illisibles ($($_.Exception.Message))" 'WARN'
+            continue
         }
-
-        if ($boitesPartagees.ContainsKey($cle)) {
-            $statut = 'BoitePartagee'
-        } elseif (-not $utilisateur['accountEnabled']) {
-            $statut = 'Bloque'
-        } elseif (-not $activiteConnue) {
-            $statut = 'Inconnu'
-        } elseif ($derniere -and $derniere -ge $limite) {
-            $statut = 'Actif'
-        } elseif (-not $derniere -and $creation -and $creation -ge $limite) {
-            $statut = 'RecentJamaisConnecte'
-        } elseif (-not $derniere) {
-            $statut = 'JamaisConnecte'
-        } else {
-            $statut = 'Inactif'
-        }
-
-        $parGroupe = @{}
-        foreach ($etat in @($utilisateur['licenseAssignmentStates'])) {
-            if ($etat -and $etat['assignedByGroup']) { $parGroupe[[string]$etat['skuId']] = $true }
-        }
-
-        $licences = foreach ($licence in @($utilisateur['assignedLicenses'])) {
-            $idSku = [string]$licence['skuId']
-            $infoSku = $skuParId[$idSku]
-            [pscustomobject]@{
-                SkuId      = $idSku
-                Code       = if ($infoSku) { $infoSku.Code } else { $idSku }
-                Nom        = if ($infoSku) { $infoSku.Nom } else { $idSku }
-                Prix       = if ($infoSku) { $infoSku.Prix } else { $null }
-                Associatif = if ($infoSku) { $infoSku.Associatif } else { $false }
-                Gratuit    = if ($infoSku) { $infoSku.Gratuit } else { $false }
-                ParGroupe  = $parGroupe.ContainsKey($idSku)
-            }
-        }
-        $licences = @($licences)
-
-        [pscustomobject]@{
-            Nom           = [string]$utilisateur['displayName']
-            Upn           = $upn
-            Statut        = $statut
-            Derniere      = $derniere
-            Jours         = if ($derniere) { [int][math]::Floor(($maintenant - $derniere).TotalDays) } else { $null }
-            Creation      = $creation
-            Licences      = $licences
-            Cout          = [double](($licences | Where-Object { $null -ne $_.Prix } | Measure-Object -Property Prix -Sum).Sum)
-            PrixInconnu   = [bool](@($licences | Where-Object { $null -eq $_.Prix }).Count -gt 0)
-            ParGroupe     = [bool](@($licences | Where-Object { $_.ParGroupe }).Count -gt 0)
-            BoitePartagee = if ($boitesPartagees.ContainsKey($cle)) { $boitesPartagees[$cle] } else { $null }
-        }
+        Add-ConstatsRegles -AdresseBoite $adresseBoite -Regles $regles
     }
-    $comptes = @($comptes)
+    $erreurs = $compteurs.Erreurs
+    $masqueesDisponibles = $etatLecture.Masquees
 
-    # Comptes ne portant que des licences gratuites non associatives (comptes de ressources Teams,
-    # Power Automate Free...) : aucune licence payée, ils sont écartés de l'analyse
-    $seulementGratuites = @($comptes | Where-Object { @($_.Licences | Where-Object { -not ($_.Gratuit -and -not $_.Associatif) }).Count -eq 0 })
-    $comptes = @($comptes | Where-Object { @($_.Licences | Where-Object { -not ($_.Gratuit -and -not $_.Associatif) }).Count -gt 0 })
-
-    $statutsFantomes = @('Bloque', 'Inactif', 'JamaisConnecte')
-    $fantomes = @($comptes | Where-Object { $_.Statut -in $statutsFantomes } | Sort-Object -Property Cout -Descending)
-    $aSurveiller = @($comptes | Where-Object { $_.Statut -in @('RecentJamaisConnecte', 'Inconnu') })
-    $partagees = @($comptes | Where-Object { $_.Statut -eq 'BoitePartagee' })
-    $coutFantomes = [double](($fantomes | Measure-Object -Property Cout -Sum).Sum)
-
-    # Licences non attribuées (abonnements actifs et payants uniquement)
-    $nonAttribuees = foreach ($infoSku in $skuParId.Values) {
-        $libres = $infoSku.Total - $infoSku.Attribuees
-        if ($infoSku.Statut -eq 'Enabled' -and $libres -gt 0 -and $null -ne $infoSku.Prix -and $infoSku.Prix -gt 0) {
-            [pscustomobject]@{ Nom = $infoSku.Nom; Code = $infoSku.Code; Total = $infoSku.Total; Attribuees = $infoSku.Attribuees; Libres = $libres; Prix = $infoSku.Prix; Cout = $libres * $infoSku.Prix }
-        }
-    }
-    $nonAttribuees = @($nonAttribuees | Sort-Object -Property Cout -Descending)
-    $coutNonAttribuees = [double](($nonAttribuees | Measure-Object -Property Cout -Sum).Sum)
-    $coutTotal = $coutFantomes + $coutNonAttribuees
-
-    # Répartition par licence des comptes fantômes
-    $parLicence = foreach ($groupe in ($fantomes | ForEach-Object { $_.Licences } | Group-Object -Property Code)) {
-        $premiere = $groupe.Group[0]
-        [pscustomobject]@{
-            Nom    = $premiere.Nom
-            Code   = $groupe.Name
-            Nombre = $groupe.Count
-            Prix   = $premiere.Prix
-            Cout   = if ($null -ne $premiere.Prix) { $groupe.Count * $premiere.Prix } else { $null }
-        }
-    }
-    $parLicence = @($parLicence | Sort-Object -Property @{ Expression = { if ($null -ne $_.Cout) { $_.Cout } else { -1 } } } -Descending)
-    $licencesSansPrix = @($parLicence | Where-Object { $null -eq $_.Prix })
-
-    # Licences associatives et gratuites
-    $skusAssociatifs = @($skuParId.Values | Where-Object { $_.Associatif })
-    $syntheseAssociative = foreach ($infoSku in $skusAssociatifs) {
-        $nbFantomes = @($fantomes | Where-Object { @($_.Licences | Where-Object { $_.SkuId -eq $infoSku.SkuId }).Count -gt 0 }).Count
-        [pscustomobject]@{
-            Nom        = $infoSku.Nom
-            Code       = $infoSku.Code
-            Gratuit    = $infoSku.Gratuit
-            Prix       = $infoSku.Prix
-            Total      = $infoSku.Total
-            Attribuees = $infoSku.Attribuees
-            Fantomes   = $nbFantomes
-            Libres     = [math]::Max(0, $infoSku.Total - $infoSku.Attribuees)
-        }
-    }
-    $syntheseAssociative = @($syntheseAssociative)
-    $gratuitesTotal = [int](($syntheseAssociative | Where-Object { $_.Gratuit } | Measure-Object -Property Total -Sum).Sum)
-    $gratuitesAttribuees = [int](($syntheseAssociative | Where-Object { $_.Gratuit } | Measure-Object -Property Attribuees -Sum).Sum)
-    $gratuitesFantomes = [int](($syntheseAssociative | Where-Object { $_.Gratuit } | Measure-Object -Property Fantomes -Sum).Sum)
-    $titulairesAssociatifs = @($comptes | Where-Object { @($_.Licences | Where-Object { $_.Associatif }).Count -gt 0 })
-    $actifsAssociatifs = @($titulairesAssociatifs | Where-Object { $_.Statut -eq 'Actif' }).Count
-    $tauxUsage = if ($titulairesAssociatifs.Count -gt 0) { [math]::Round(100 * $actifsAssociatifs / $titulairesAssociatifs.Count, 0) } else { $null }
-
-    # -----------------------------------------------------------------------------------------
-    # Rapport HTML
-    # -----------------------------------------------------------------------------------------
-    Set-Progression 90 'Écriture du rapport'
-    Write-Log 'Écriture du rapport HTML...' 'INFO'
-    $logo = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAVcUlEQVR42u1beXhV1bX/rb3POTc3CSSQEAQBBcEBpE+EIsrjXagDzgXlBLUqpSqIs7XytM96c18/tHV8+nDC1gG0Sg5FrfPwhIvWVgVBCsEyz0MYMt/hnL33en/cGwiQhIjQ4vd1f9/98n3Jzdl7/fZvrf1ba+0D/HMGAUyZnyBmJvxrAAAEAIFIxHJdV2YBOtw78Y8f77zzTujtefPy165fbyzb5puuvJkvOG9ITaAUAID3ASUSiYh4fK4GiL/XAEQiESsej6vBl159+9rttXem034gCMK2JNtS1NuOvcOx7BWOpK+L8totvuJHpy684fqJNXq32a5EtC8jFjOHak3WP4MBDUnVIWXQRWdCANKBASkGfAMgPcyWEluqGlD20jtbe587dl5RYbs/XVc69O3xo8dXI5YFAp7ZnywH53P/+AgoSBGzATggNkaADbExZJQmo3Xgp1UyCLgmrY/aWJ0oXbZ+x0u/fOyNv51w/tj7xt8V7UXwNABGJk58/wDIngACzGJ34AMEQBKAJCJLECDIMBml/SCta5JBt83Vibvf+WzRwuPPK70/+lC0GJ6ns8+h7xkAbY5PBJAkIinAzErp2pTffnNN6q5n31y0aOhl14yzBBkQHTQbjjQAuBW/JhBJi4hZKVWdVEcv27D9hd7njHk5+uCDJfA87R4ECEcUAIZBhkFgKIB1c2AwQCBYgoxJ+4HeWJu6Yvr7n8fH3fqLUzzP09+WCeJI2vpc26rPdywtbduCsKTJqEQNwDQbSgVJVlptq0ue+P6ilR+fedWks+B5GpGI9f0CgKEFCfQ7tut/D+7dfXCvkoLrO+WHvHzHrrQdRzKEyAKxHyOIYAkYXZ1Md1i6fsvbF1x78xjE4yrSRhDEkbL/RISGVGrnWy888dXC16Y/s/bDWaWjhvU7pWdJwc2FYetvlm1Lw0TIALFvcJAWwVQnfGf+io2vXvCzGy+OtxEEcaTQHwAsgh2NRgVc12G4ctp9921ZOHv61DmTR/zw+K7FkwpyQ1tI2JL3AYGzLmELNjXJtJi/YtOMi8bdPCQejytEo+KIB4CyRhARxzIyVwOeBjPBdeXx59+a/tJ77unzhp50+lGFodczbMB+SpBBQhKbej9ov3Ddeu/GaLQrYjHTGghHDAOaVTJEnBU7hEjEem7KlHXrPpo9+thOBffkOLYwvH/uRCBJbHRVSnf78POKl5nZQkUFtTTFEXQKEADZ8p+zdPaVFotfnzHl5GO7TswNOdpwM9qBSEIbVVnvDz911E9+ThmNII5oFyBwhvmtjYx7MA8caM976alpJx3T7frckC0M837uQAIy7ft6U1UietnPf35iSxrhHwpAfX09lbuulKSEIMbukhARSABGG7ShOsRYsCDAwIH2Jy9N/X2P4oI7Q05IstkPPZIEJAKdO3/p+vsFAfA8/qcBUO66csGCBVzqeboqcBLJAFAGMEzwlUFSATsDK0FE7ALygEAsWKAQiViL//TSQ53b5cwQtrR4vyOSpFFKVyfVxRdNvHMYALOvXD7sADCDooAo9TzNzObTVx4ZdnXP+hHjelTj5t61dFPvakzsXUuXdK3B2OP805Z/Na+T53k+EXG09SOMMXy4UdrQ/RPG3tIh7Kw1EGJf1SgEkAy0WLp63e2CCN4+LKDDazwTETEg8e4L91xct2LRXX7NjtOFboDgzCnHYAgiMAMsHSCnYJNd1G360SMmPnTGGWfsKnddWZo5CZodrutKz/P0j6782ahFa3e+lvJ9I4iaAseaGfkhO3XuD/ueMuOR3yxHNCoaq0rycBu/njl8mvzmf5OrFz1sarZ199NJ1kwm0MTKsFEaJjBklAGMUgy/rkCkq4dVr14w6tprrvx61P1PrC13XelVVDSbJVZkfi82LFm0rLh3v6FJZXoTjAZ2g0ACMEZIJ5VMbK1cvuQTlJQIZJ8nDqPxtGUL530WHfOGqFxxfbquyqQZGkIaC0aGbSHzchwrPy/HynWE5UgWTEyKpE4kUkpXbTihamn8/Tem3XNhqefp8layPNd1SRlGr+Kih0JSgHlfZhMpbVDT4F/IzAKeZxrZLw/XqTZ37lx+84Gx00XV6ouTiXQAYUliI8I5jtBOQbUo6Py+yOs0U+d1+EDmF61SZOdYgktI+YKZoEEGqTpH11ddeNPtd7x3YeyhLS0xoaKiAgBozZL56556qfySBsWdKRMLqHFFzEyCULT0669f/vrzP1cjGhWIx9k6DNFelMZiekDhzuus2g1jG5K+gpAWsYYdbg/RrfcTPfue+cCwi8ev3xOvCMzGefPJyaNr1iy+36nf2tMP2CghtZXY3n7zV+//jpmHlhEFe+LK3qSLRCIWEal+5102u9rHySrwDdFuhhOBja85t2Jz5QAAa7Pq8NBWhbOLM4sXf9Jh0QuxeylRxyQkMSu28gpM+z6nX3vRzY+8CExHFBD9XNDSyghVxONMRD6AmQsXfvTpN+WPvm7v2jjI12xSgdHhhu0DX/vtpMtiwIv9vFLZnGIqKSlhAOhe3PHDzbXr722G3cxCoK4+ORDAa5HKSoofagA8r1QA0Ks/eHl0KKjrljDQYE05ublCHt0vdtHND7/4zMCB9uYLL9SxWMzAA4D47v+fP2GCPWDAWZv+Gn+/dOWfHvhC1mwrMmQZ4zdwcteGm5h5BhHp5ucuNwDhhF6dlny9bmNlWpkSapJmEIi1MUglU8cJIsSzgB3SILi01GOQQGLn5tFGpViQMLYkocJF37iTpz1Y7kJOmD9fxVpobAyaNi2YE41aQyIj1+R0PvbBUE4ugQ0CxaTqq075v1cePBkAuFl9kHGL/ykrq5WWtTJjGpsmkUkYY8BCdNPGiMYkSxxK+scAs8Po9kGyob9ShpgZtuMgVFD8KhElARfN+O9eYy5gmEFd+p4+MxA5DQRjMaDCtrF2rf/7QAAow9wW1u1KSwgjSW4WQgK8z1xMSKsgHwumyUOuBMvKyggA/vqHR4uJdZExDAYTrBw4BUULmUFw2/CcWIyJwGdccM1GtnKW2VJCkNAwCqah7uhGlJodkUrSzMjNseukpP1rDmxg2U7BBxVhp/H31t7fibagDGOtlav3HsoPASbMzABIaAhYwqkjApeXtx1QOydXv3jr8GSmDkzQSsN2Qh0BoKIk3upadlZVVRpysg2YvU2yLcvRxcWyOQA4a+h3GqG89mnBImUIeQQYSUb4yXQeA+R9i+cEqYSc8Yuz82Qmn4C0JIxS1QDQt7J1CW/btpVUzdVXCL7vJ9WGDWo/Fxh/992dznKv6jHox2O7N/0MG/vT7ue7445qgwswAAy4dNIOLa3tUgqAiFmlEaSqTiOA0RYEolFiBs3znu2BwD9RaQNmIyEsIJy7AQAwPNLqI/Lz8osFEZq207N1Qxij6i6aMCG9B4CsxPxq8dp7vt5au3rt9vqVa7fXr8l8GlZXbNyx5ptdtX9ZsmSJ01oClcneIIpJ1Fo5eUtsIRkgBH4afnXlWGYOA94B8/1pW96SROBtqz8f65hkroHQBLYSSuiOPfovyATB4c23x+NxtgQhkUi011oDtNdcTMSwpVWDPSqRdzMgrdXmhDIyqYyV1CwzH2MlApY1Sb/zs96bXTMbFG3RgH4VLgGMvKKjX4PjELMRgWZjp6r6/PH+6yaXetATB5HV3DHGAD0zYYI9cdqCYM575b3T29bc4adSTERsW4JFbuFXZ15+6xIARLFmXZUA6EAbiwR1N8ZkBOCeCVgICWmJrVIQNwolgcpKAoBwTs4KxxJAptXKlEGHCcZAWjkLKlaemNXdLQLglpcbADjmzOtmB7L9OosgSEhOJRMmubniV28/Nfm6aQtkQLGYiQJiTjRizYlGrHIXkgCeOG1aMH/+Jz22zp3uyYYdxZqJDRuyQ3kULun2BBGZaDQiWwvIV0y8ozAV6N5g3outDEAQISStlYYBRDJuJKLDM3QqzLdWSTYBZ1rUjcqCCGQCA6pJJIYAgJcFrCU3KHddOWDAgOrCHv2mhPLaEenAMEkyyVpRs+zP02bdd9W0z96b3jsmbTMiFlcjYnFV6kEzs/PO1Dt/8s3MKXFTteEUX7MBgXNsIYPczvPH/OKZmVFAlJXN1S1khAIAbW1InhoYFGZCZ1N3ZUEw6NA+f3FWO/OeeiTAn332WfiS/7y/os7nYwnaNBFJhkmIorA1f93Hrw2mDKu4NUGEsjJCWRlmxa6Yie3LxzQk0wGEtNgo5IQcCkIFCTuvcC4zLRaW5Wv2u+n6hjPsoP5ElW6AMmQgwBYbKQpKqruedtGIEaW3L4pGoyLW8vUYSYDuPbL0ka316ds5CBRo9ynHhpnyQ076h32P6f/2M4+vaCyKNCIkCDC9zxkzc3NdyiWjDfYwAYaZw46jh5zQfejbv5/6peu6wmulSsNZ59uyhXPjT4yZJWvWn1tf32Agbc4UwI10LAu2bWcc12j4vg9lYCAkw2h2pLA4vzjR/rhTR19840MfHKAyRAAwZ86cvCtjjy/dlfB7SGKz55RjzSRlB1su3DDv9dOISO2mBQBEIhHBAArynbccaZHZ95oWwfiarZWbtt9IAHveAQsCzMzo0oUaxv561mh0Ov6pULsOwpGQYJZgCnzFfkMila5LpPxkWqU1Sx8AS9YyLxy2qKDrks7/NmJkG4xvpD9PfvLFSxsC00PA6L1ULgNCCOTmhz8iogDZ7+/WAcOzceDsgYM/cATvzO4+N62ya63MrvpU6ZgJN/YHDtyHJyLOpscp995Xbmh3/OALqEO3T0VOPsLhHNux2HEsCoUschyJUDgknZzcdtIu7LLJ6ta/bMQD7w45e9yvPj2Q8QDI8zxmXh7asrP6Tl8pJqK94pQBCUfA9CopnN0sdbIwSnie7nPu2Ge31CavhQ50UzcAs4awZEm+8+GqD2eNpOHDJdpwd48ZVEagGGCE5eDdZ/7rtNptq87Xidr+firZkdhIYYeSdk54Tbiw25wu//6TjwYNGrSjMeujA12Ji0QsxOPq1FFX3L1qe/19Kgg0ETXdHM0kZFHY/mLdx7PPICLTVBvtVw/o07noiar6DeMTCiSoSduOSLJWeldKnD1w9JW3IB5/DAMn2liAoHUmZFpXjTs58pro5wA+B1lN4CfAND7mUZS7rnTLPUPUuvHZirByb7j1lHlL1t8T+MoIsXeGy8ywLYlOBblPEpFurCLvnw16ngai4r3pTy4qyLE9IS0BZrN3u4mE7/tm3Y6631583W1nYcG0oK0XEbI0Jo5GRTQascBKwChkPgG5LmR5uSuZmUo9T2eBa0UxR4XnefrhZ5/t+NdlG6bXp/1cIXgfpcqGIUQ7B8tn3XrtzKy7mJYbI9HMPZ1Tex9XlmtRSmd0AO+NAVEyUKH5K9fPdCfdMjBzESHa1soSUyxmYrG42qeBwZ4HXVrq6QPVC7LWi1gsZnhJufOk98Er1SnVH7xXKTx7eoFzHIt6dS3+dc8RI1Juk+DXcmPEdSXN8vQPRl0RW7u94V7l+4qI9jXQGCZRELY3D+t73Kjypx7+MuuLGofg9mbrLp+5bvv+9Ol51734xoyqhD/aaK2I9nVn1kyW7FIQ/njFezPPIiqj5tL6/Qsi5eWGGfKB6899oEPYns8kLPB+RUghYExtKug6b9nK94Zfde1IxOMKAB2gnfXdyu1Z4ydHf9PthhlvvluVCJo1ngA2TNTOkXVD+xx3YxNWtaE5munJ8ciRVzcM/kGf8e1Ddo3JFtj2+Z4gsKlJBB2XrKl8a/Al4ybbUphYLGYQiVg4dEBQ9shlisfVRRNvOfvVT+Z/uqUuNYyV0s2wE9qwzgnZ4rjOhbe9OPX+bzIN0eYDqmw+q4yz67rS+90z204dMnR5dSI9Nq20EZnzlfaOCTC+NrI6qc7u0qffoHNGnr1o6ayZlYjHGYB0XVdkGxffyuhoNCrimRaWQUUFP/vwwx3XhEruXbZh65M1yaCDYK0haL/1s2FlO47Vo6j91K9em3Efu66saEVH0IHOWIrH1cDR425bs6Pm0UQqpaUQopn/YzYwsCyZZ1FdcV7o6f4ndHnSe+yxtU1gF5FIRJSUlHDfvn05tm/oqaigyspKimeA273g559/vvDpd+ZevWlH3e21aX2sCnwIQaY59jJDCWlZXQpCs//+brnbJG/hgwMgg4IlKa5OHTO+bNXWqmgyldYyc9ZSM6rHGJCwLBt5gms6FhTMLmonX7npkvP/cnlpab1uw9YLAIuXlDu/fPzPA1Zs3PrjmoR/eSIwx6aVgmSjQdQsa41hJW3H6pRrv7Hqw7tcokGqJb8/mPa4lAQ90L3m7lWbd96X8H1IgmmhqszMbACSZFlwiBG25QbHtj4NO9bf2rVvt7xrQYdN9fWJbWRpFQgS7Zx2HXfu2tGtJpHqkw7UyUnfPz3pBycEkKRUAGLWWXnb7HzGsLFDIdmlnTPr3cmTruo5YkQa0Si15cWKb3M/QBKgh1z605+t3LbrqYbAOIJN05Rz/6SQ2TAgmAQJISClBLEBjAaBjWM7bLSiQENACEAQlGYYozPfA6lsf6+FgMqaDUknZOOYgvwnFr710m1EpA6QNh80ALt191njJ0VWrNv2/M6k6sna10SCDtBjMMQwpjEDJQhG5lKE2FO0Z4ANQTARBO+pVTRPMkOahbDyc+xEr5IOd3wx67mnDaOxG8ZtP2K+vRSxgLia8thjnV5677PHKuuSlycCDcGmNZq2nDZ/uzUwGNoAlmPbKAzZX/bredRNb/9+6hfYc1TztztjD2I0JhRSEP798kljVm/bEatNpvoGSoPY6EzwbSFQHtwwzDAMWNKSyLXkju7FhY98+cfnHyQi1cjMg73McLDNQMoWXXnJkjn5V//quWu3VtffkAhMn0AbQGsArDPX4ECZa59tmo+zBRXObqckISGlQFiiqjA/5/mBJ3V//A8PP7yuMSmKfYe3yL77DmXrCJmSVHn+XVPfHbWluvqqRDoYqozIUyAYo8FGQ+yhKDezEOJMhiSIBEgISEGwSSPXcRYWF+a9OuSkY155asqUDU3m/c5vjh0qihJct7HlDAng3Im39Nm0ddd/1CZS5yR8dRIb7u0bEzacLdc3EZVszO7boo4USkhamyPk34s65s8r6djh44+fnzo/HajdHWBweeY9oUN0n+fQJiwZILhpusvMzsVXXXd0DYmjlKJe1XU1hWE71FEZbdm2ZWrrGnZ0Ku5Qb1n2upDmjTeMOWfbJaNG1Zl9mVZ+6Aw//CNz719mXnI8qCHhuvIwZpeHhQEtzxONEioqyM02V5q2N+MA3JIS9gCgb19GrIwPx3vC/xrNjP8HzZkdZcfIlLEAAAAASUVORK5CYII='
-
-    $css = @'
-:root {
-  color-scheme: light;
-  --jesto-bleu: #0C374B; --jesto-or: #A0642F;
-  --bg: #FFFFFF; --surface: #F5F5F5; --text: #333333; --text-muted: #6B6B6B;
-  --heading: #0C374B; --accent: #A0642F; --border: #D9DEE1;
-  --band-bg: #0C374B; --band-text: #FFFFFF; --th-bg: #0C374B; --th-text: #FFFFFF;
-  --alerte: #B3261E; --ok: #2E7D32;
-  --font: Arial, "Liberation Sans", Helvetica, sans-serif;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --bg: #0B1C24; --surface: #12293A; --text: #E4E9EC; --text-muted: #A3B1B9;
-    --heading: #E4E9EC; --accent: #D08E55; --border: #24404F; --alerte: #F2938C; --ok: #81C995;
-  }
-}
-*, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 1rem; line-height: 1.55; }
-.jesto-header { background: var(--band-bg); color: var(--band-text); }
-.jesto-header .in, .jesto-footer .in, main { max-width: 1100px; margin: 0 auto; padding: 0 1.25rem; }
-.jesto-header .in { display: flex; align-items: center; gap: .75rem; min-height: 64px; }
-.jesto-logo { width: 40px; height: 40px; border-radius: 50%; background: #FFFFFF; padding: 3px; flex: none; }
-.jesto-brand { font-weight: bold; font-size: 1.05rem; white-space: nowrap; }
-.jesto-doc-title { margin-left: auto; font-size: .9rem; opacity: .85; text-align: right; }
-.jesto-header::after { content: ""; display: block; height: 3px; background: var(--jesto-or); }
-main { padding-top: 1.75rem; padding-bottom: 2.5rem; }
-h1, h2, h3 { font-weight: bold; line-height: 1.25; }
-h1 { color: var(--heading); font-size: 1.9rem; margin: 0 0 .25rem; }
-h2 { color: var(--accent); font-size: 1.35rem; margin: 2.2rem 0 .6rem; }
-.jesto-version { color: var(--text-muted); font-size: .85rem; margin: 0 0 1.5rem; padding-bottom: .75rem; border-bottom: 1px solid var(--border); }
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; margin: 1rem 0; }
-.kpi { background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--jesto-bleu); border-radius: 6px; padding: .9rem 1rem; }
-.kpi.or { border-left-color: var(--jesto-or); }
-.kpi .val { font-size: 1.6rem; font-weight: bold; color: var(--heading); }
-.kpi .lib { font-size: .85rem; color: var(--text-muted); }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1rem 1.2rem; margin: 1rem 0; }
-.alerte { border-left: 4px solid var(--alerte); }
-.table-wrap { overflow-x: auto; margin: 1rem 0; }
-table { border-collapse: collapse; width: 100%; font-size: .92rem; }
-th { background: var(--th-bg); color: var(--th-text); text-align: left; padding: .55rem .7rem; white-space: nowrap; }
-td { padding: .5rem .7rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-tbody tr:nth-child(even) td { background: var(--surface); }
-td.num, th.num { text-align: right; white-space: nowrap; }
-.muted { color: var(--text-muted); font-size: .85rem; }
-.ko { color: var(--alerte); font-weight: bold; }
-.okc { color: var(--ok); font-weight: bold; }
-ul li::marker { color: var(--accent); }
-.jesto-footer { border-top: 3px solid var(--jesto-bleu); background: var(--surface); color: var(--text-muted); font-size: .8rem; }
-.jesto-footer .in { display: flex; align-items: center; gap: .5rem; min-height: 48px; flex-wrap: wrap; }
-.jesto-footer img { width: 18px; height: 18px; border-radius: 50%; background: #FFFFFF; padding: 1px; }
-.jesto-footer .brand { color: var(--heading); font-weight: bold; }
-.jesto-footer .right { margin-left: auto; }
-@media (max-width: 560px) { .jesto-doc-title { display: none; } h1 { font-size: 1.5rem; } }
-@media print {
-  :root { color-scheme: light; --bg: #FFFFFF; --surface: #F5F5F5; --text: #333333; --heading: #0C374B; --accent: #A0642F; --border: #D9DEE1; }
-  .jesto-header, th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-}
-'@
-
-    $html = [System.Text.StringBuilder]::new()
-    $titre = 'Licences payées pour des fantômes'
-    $dateRapport = (Get-Date).ToString('dd/MM/yyyy à HH:mm', $CultureFr)
-    $sourceActivite = if ($modeActivite -eq 'Connexions') {
-        'dernière connexion réussie enregistrée par Microsoft Entra ID'
-    } else {
-        "rapport d’activité Microsoft 365 sur 180 jours (Exchange, OneDrive, SharePoint, Teams…), faute de licence Microsoft Entra ID P1"
-    }
-
-    [void]$html.Append("<!DOCTYPE html>`n<html lang=`"fr`">`n<head>`n<meta charset=`"utf-8`">`n")
-    [void]$html.Append("<meta name=`"viewport`" content=`"width=device-width, initial-scale=1`">`n")
-    [void]$html.Append("<title>$(Get-TexteHtml $titre) – $(Get-TexteHtml $nomTenant)</title>`n<style>$css</style>`n</head>`n<body>`n")
-    [void]$html.Append("<header class=`"jesto-header`"><div class=`"in`"><img class=`"jesto-logo`" src=`"$logo`" alt=`"Jesto Informatique`"><span class=`"jesto-brand`">Jesto Informatique</span><span class=`"jesto-doc-title`">$(Get-TexteHtml $nomTenant)</span></div></header>`n<main>`n")
-    [void]$html.Append("<h1>$(Get-TexteHtml $titre)</h1>`n")
-    [void]$html.Append("<p class=`"jesto-version`">$(Get-TexteHtml $nomTenant) – rapport du $dateRapport – seuil d’inactivité : $JoursInactivite jours – script version $VersionScript</p>`n")
-
-    if ($rapportAnonymise) {
-        [void]$html.Append("<div class=`"card alerte`"><strong>Activité non exploitable :</strong> le rapport d’activité Microsoft 365 masque les noms des utilisateurs. Seuls les comptes bloqués sont comptés. Pour obtenir l’analyse complète, désactivez le masquage dans le Centre d’administration Microsoft 365 (Paramètres &gt; Paramètres de l’organisation &gt; Rapports), puis relancez le script.</div>`n")
-    }
-
-    # Synthèse
-    [void]$html.Append("<div class=`"kpis`">")
-    [void]$html.Append("<div class=`"kpi`"><div class=`"val`">$(Format-Euro $coutTotal)</div><div class=`"lib`">gaspillés par mois, soit $(Format-Euro ($coutTotal * 12)) par an</div></div>")
-    [void]$html.Append("<div class=`"kpi`"><div class=`"val`">$($fantomes.Count)</div><div class=`"lib`">comptes fantômes licenciés, pour $(Format-Euro $coutFantomes) par mois</div></div>")
-    [void]$html.Append("<div class=`"kpi or`"><div class=`"val`">$(($nonAttribuees | Measure-Object -Property Libres -Sum).Sum + 0)</div><div class=`"lib`">licences payées non attribuées, pour $(Format-Euro $coutNonAttribuees) par mois</div></div>")
-    if ($skusAssociatifs.Count -gt 0) {
-        [void]$html.Append("<div class=`"kpi or`"><div class=`"val`">$gratuitesFantomes / $gratuitesAttribuees</div><div class=`"lib`">licences gratuites (subvention) attribuées à des fantômes, sur $gratuitesTotal obtenues</div></div>")
-    }
-    [void]$html.Append("</div>`n")
-    [void]$html.Append("<p class=`"muted`">Activité mesurée par : $(Get-TexteHtml $sourceActivite). Montants calculés aux prix publics Microsoft France, HT, engagement annuel (relevé du $DateReleveTarifs), hors licences dont le prix n’est pas connu.</p>`n")
-
-    # Comptes fantômes
-    [void]$html.Append("<h2>Comptes fantômes ($($fantomes.Count))</h2>`n")
-    if ($fantomes.Count -eq 0) {
-        [void]$html.Append("<p>Aucun compte bloqué ou inactif ne porte de licence.</p>`n")
-    } else {
-        [void]$html.Append("<div class=`"table-wrap`"><table><thead><tr><th>Nom</th><th>Compte</th><th>Situation</th><th>Dernière activité</th><th>Licences</th><th>Attribution</th><th class=`"num`">Coût / mois</th></tr></thead><tbody>`n")
-        foreach ($compte in $fantomes) {
-            $listeLicences = ($compte.Licences | ForEach-Object {
-                $texte = Get-TexteHtml $_.Nom
-                if ($_.Gratuit) { $texte += ' <span class="muted">(gratuite)</span>' } elseif ($null -eq $_.Prix) { $texte += ' <span class="muted">(prix inconnu)</span>' }
-                $texte
-            }) -join '<br>'
-            $derniereTexte = if ($compte.Derniere) { "$(Format-Date $compte.Derniere) <span class=`"muted`">($($compte.Jours) j)</span>" } else { '—' }
-            $attribution = if ($compte.ParGroupe) { 'Par groupe <span class="muted">(retirer du groupe)</span>' } else { 'Directe' }
-            $cout = (Format-Euro $compte.Cout) + $(if ($compte.PrixInconnu) { ' <span class="muted">+ ?</span>' } else { '' })
-            [void]$html.Append("<tr><td>$(Get-TexteHtml $compte.Nom)</td><td>$(Get-TexteHtml $compte.Upn)</td><td>$(Get-TexteHtml $libelles[$compte.Statut])</td><td>$derniereTexte</td><td>$listeLicences</td><td>$attribution</td><td class=`"num`">$cout</td></tr>`n")
-        }
-        [void]$html.Append("</tbody></table></div>`n")
-    }
-
-    # Répartition par licence
-    if ($parLicence.Count -gt 0) {
-        [void]$html.Append("<h2>Répartition par licence</h2>`n<div class=`"table-wrap`"><table><thead><tr><th>Licence</th><th>Code</th><th class=`"num`">Comptes fantômes</th><th class=`"num`">Prix / mois</th><th class=`"num`">Coût / mois</th></tr></thead><tbody>`n")
-        foreach ($ligne in $parLicence) {
-            $prixTexte = if ($null -ne $ligne.Prix) { Format-Euro $ligne.Prix } else { 'inconnu' }
-            $coutTexte = if ($null -ne $ligne.Cout) { Format-Euro $ligne.Cout } else { '—' }
-            [void]$html.Append("<tr><td>$(Get-TexteHtml $ligne.Nom)</td><td class=`"muted`">$(Get-TexteHtml $ligne.Code)</td><td class=`"num`">$($ligne.Nombre)</td><td class=`"num`">$prixTexte</td><td class=`"num`">$coutTexte</td></tr>`n")
-        }
-        [void]$html.Append("</tbody></table></div>`n")
-    }
-
-    # Licences non attribuées
-    [void]$html.Append("<h2>Licences payées non attribuées</h2>`n")
-    if ($nonAttribuees.Count -eq 0) {
-        [void]$html.Append("<p>Aucune licence payante en surplus.</p>`n")
-    } else {
-        [void]$html.Append("<div class=`"table-wrap`"><table><thead><tr><th>Licence</th><th class=`"num`">Achetées</th><th class=`"num`">Attribuées</th><th class=`"num`">Libres</th><th class=`"num`">Prix / mois</th><th class=`"num`">Coût / mois</th></tr></thead><tbody>`n")
-        foreach ($ligne in $nonAttribuees) {
-            [void]$html.Append("<tr><td>$(Get-TexteHtml $ligne.Nom)</td><td class=`"num`">$($ligne.Total)</td><td class=`"num`">$($ligne.Attribuees)</td><td class=`"num`">$($ligne.Libres)</td><td class=`"num`">$(Format-Euro $ligne.Prix)</td><td class=`"num`">$(Format-Euro $ligne.Cout)</td></tr>`n")
-        }
-        [void]$html.Append("</tbody></table></div>`n<p class=`"muted`">Les quantités achetées peuvent inclure des licences d’essai.</p>`n")
-    }
-
-    # Licences associatives
-    if ($skusAssociatifs.Count -gt 0) {
-        [void]$html.Append("<h2>Licences associatives</h2>`n<div class=`"table-wrap`"><table><thead><tr><th>Licence</th><th>Tarif</th><th class=`"num`">Obtenues</th><th class=`"num`">Attribuées</th><th class=`"num`">Dont fantômes</th><th class=`"num`">Libres</th></tr></thead><tbody>`n")
-        foreach ($ligne in $syntheseAssociative) {
-            $tarif = if ($ligne.Gratuit) { 'Gratuite (subvention)' } elseif ($null -ne $ligne.Prix) { Format-Euro $ligne.Prix } else { 'inconnu' }
-            [void]$html.Append("<tr><td>$(Get-TexteHtml $ligne.Nom)</td><td>$tarif</td><td class=`"num`">$($ligne.Total)</td><td class=`"num`">$($ligne.Attribuees)</td><td class=`"num`">$($ligne.Fantomes)</td><td class=`"num`">$($ligne.Libres)</td></tr>`n")
-        }
-        [void]$html.Append("</tbody></table></div>`n")
-        if ($null -ne $tauxUsage) {
-            $classe = if ($tauxUsage -ge 85) { 'okc' } else { 'ko' }
-            [void]$html.Append("<p>Comptes actifs parmi les titulaires d’une licence associative : <span class=`"$classe`">$tauxUsage %</span> ($actifsAssociatifs sur $($titulairesAssociatifs.Count)). Microsoft demande aux associations de maintenir au moins 85 % d’utilisation active des licences attribuées, sous peine de ne plus être éligibles aux prochaines subventions. Cet indicateur suit la même idée mais n’est pas le calcul officiel de Microsoft.</p>`n")
-        }
-    }
-
-    # Boîtes partagées
-    if ($partagees.Count -gt 0) {
-        [void]$html.Append("<h2>Boîtes partagées et ressources licenciées ($($partagees.Count)) – à vérifier</h2>`n")
-        [void]$html.Append("<p class=`"muted`">Une boîte partagée n’a pas besoin de licence, sauf au-delà de 50 Go ou avec une archive en ligne. Ces comptes ne sont pas comptés dans le gaspillage.</p>`n")
-        [void]$html.Append("<div class=`"table-wrap`"><table><thead><tr><th>Nom</th><th>Compte</th><th>Type</th><th class=`"num`">Taille</th><th>Archive</th><th>Licences</th><th class=`"num`">Coût / mois</th></tr></thead><tbody>`n")
-        foreach ($compte in $partagees) {
-            $listeLicences = ($compte.Licences | ForEach-Object { Get-TexteHtml $_.Nom }) -join '<br>'
-            $archive = if ($compte.BoitePartagee.Archive) { 'Oui' } else { 'Non' }
-            [void]$html.Append("<tr><td>$(Get-TexteHtml $compte.Nom)</td><td>$(Get-TexteHtml $compte.Upn)</td><td>$(Get-TexteHtml $compte.BoitePartagee.Type)</td><td class=`"num`">$($compte.BoitePartagee.TailleGo.ToString('N1', $CultureFr)) Go</td><td>$archive</td><td>$listeLicences</td><td class=`"num`">$(Format-Euro $compte.Cout)</td></tr>`n")
-        }
-        [void]$html.Append("</tbody></table></div>`n")
-    }
-
-    # À surveiller
-    if ($aSurveiller.Count -gt 0) {
-        [void]$html.Append("<h2>À surveiller ($($aSurveiller.Count))</h2>`n<p class=`"muted`">Ces comptes ne sont pas comptés dans le gaspillage.</p>`n")
-        [void]$html.Append("<div class=`"table-wrap`"><table><thead><tr><th>Nom</th><th>Compte</th><th>Situation</th><th>Créé le</th><th>Licences</th><th class=`"num`">Coût / mois</th></tr></thead><tbody>`n")
-        foreach ($compte in $aSurveiller) {
-            $listeLicences = ($compte.Licences | ForEach-Object { Get-TexteHtml $_.Nom }) -join '<br>'
-            [void]$html.Append("<tr><td>$(Get-TexteHtml $compte.Nom)</td><td>$(Get-TexteHtml $compte.Upn)</td><td>$(Get-TexteHtml $libelles[$compte.Statut])</td><td>$(Format-Date $compte.Creation)</td><td>$listeLicences</td><td class=`"num`">$(Format-Euro $compte.Cout)</td></tr>`n")
-        }
-        [void]$html.Append("</tbody></table></div>`n")
-    }
-
-    # Notes
-    [void]$html.Append("<h2>À savoir</h2>`n<ul>`n")
-    [void]$html.Append("<li>Avant de retirer la licence d’un ancien salarié, convertissez sa boîte aux lettres en boîte partagée si son contenu doit être conservé : sans licence, la boîte est supprimée au bout de 30 jours.</li>`n")
-    [void]$html.Append("<li>Une licence attribuée par un groupe se retire en sortant le compte du groupe, pas sur le compte lui-même.</li>`n")
-    [void]$html.Append("<li>Les prix utilisés sont les tarifs publics Microsoft France (HT, engagement annuel, relevé du $DateReleveTarifs). Vos prix réels peuvent différer (revendeur, remise, engagement mensuel).</li>`n")
-    if ($licencesSansPrix.Count -gt 0) {
-        $codes = ($licencesSansPrix | ForEach-Object { Get-TexteHtml $_.Code }) -join ', '
-        [void]$html.Append("<li>Licences portées par des fantômes sans prix connu, non comptées dans les montants : $codes.</li>`n")
-    }
-    if ($Association) {
-        [void]$html.Append("<li>Tarifs associatifs appliqués à Business Basic (subvention gratuite jusqu’à 300 utilisateurs), Business Standard et Business Premium, à la demande (case « association » cochée) : Microsoft ne permet pas de lire le tarif d’un abonnement dans le tenant.</li>`n")
-    }
-    if ($seulementGratuites.Count -gt 0) {
-        [void]$html.Append("<li>$($seulementGratuites.Count) compte(s) ne portant que des licences gratuites (comptes de ressources Teams, Power Automate Free…) ne sont pas listés : ils ne coûtent rien.</li>`n")
-    }
-    if ($noteBoites) { [void]$html.Append("<li>$(Get-TexteHtml $noteBoites)</li>`n") }
-    [void]$html.Append("<li>Script en lecture seule : rien n’a été modifié dans le tenant.</li>`n</ul>`n")
-
-    [void]$html.Append("</main>`n<footer class=`"jesto-footer`"><div class=`"in`"><img src=`"$logo`" alt=`"`"><span class=`"brand`">Jesto Informatique</span><span class=`"right`">www.jesto.fr – version $VersionScript</span></div></footer>`n</body>`n</html>`n")
-
-    if (-not (Test-Path -LiteralPath $DossierRapport)) { New-Item -Path $DossierRapport -ItemType Directory -Force | Out-Null }
+    # --- Export CSV (séparateur « ; » et UTF-8 avec BOM : ouverture directe dans Excel)
+    Set-Progression 97 'Écriture du fichier'
+    if (-not (Test-Path -LiteralPath $Dossier)) { New-Item -Path $Dossier -ItemType Directory -Force | Out-Null }
+    $ordre = @{ 'Critique' = 1; 'Élevée' = 2; 'Moyenne' = 3 }
+    $tries = @($constats | Sort-Object -Property @{ Expression = { $ordre[$_.'Gravité'] } }, 'Boîte')
     $nomFichierTenant = ($nomTenant -replace '[^\w\-]', '_')
-    $cheminRapport = Join-Path -Path $DossierRapport -ChildPath ('Licences-fantomes_{0}_{1}.html' -f $nomFichierTenant, (Get-Date).ToString('yyyyMMdd-HHmm'))
-    Set-Content -LiteralPath $cheminRapport -Value $html.ToString() -Encoding utf8
+    $chemin = Join-Path -Path $Dossier -ChildPath ('Controle-transferts_{0}_{1}.csv' -f $nomFichierTenant, (Get-Date).ToString('yyyyMMdd-HHmm'))
+    if ($tries.Count -gt 0) {
+        $tries | Export-Csv -LiteralPath $chemin -Delimiter ';' -NoTypeInformation -Encoding utf8BOM
+    } else {
+        # Aucun constat : le fichier daté sert quand même de preuve de contrôle
+        [pscustomobject][ordered]@{ 'Gravité' = 'Aucune'; 'Boîte' = "$($boites.Count) boîte(s) contrôlée(s)"; 'Type' = ''; 'Règle' = ''; 'Activée' = ''; 'Action' = ''; 'Destinataires' = ''; 'Externe' = ''; 'Dossier cible' = ''; 'Mots-clés' = ''; 'Raison' = 'Aucun transfert ni règle suspecte trouvé'; 'Identifiant' = '' } |
+            Export-Csv -LiteralPath $chemin -Delimiter ';' -NoTypeInformation -Encoding utf8BOM
+    }
 
     return [pscustomobject]@{
-        Tenant              = $nomTenant
-        Chemin              = $cheminRapport
-        Mode                = $modeActivite
-        Anonymise           = $rapportAnonymise
-        NbFantomes          = $fantomes.Count
-        CoutFantomes        = $coutFantomes
-        NbLibres            = [int](($nonAttribuees | Measure-Object -Property Libres -Sum).Sum + 0)
-        CoutLibres          = $coutNonAttribuees
-        Total               = $coutTotal
-        Associatif          = ($skusAssociatifs.Count -gt 0)
-        GratuitesTotal      = $gratuitesTotal
-        GratuitesAttribuees = $gratuitesAttribuees
-        GratuitesFantomes   = $gratuitesFantomes
-        NbGratuitsEcartes   = $seulementGratuites.Count
+        Tenant            = $nomTenant
+        Chemin            = $chemin
+        NbBoites          = $boites.Count
+        Erreurs           = $erreurs
+        Constats          = $tries
+        Critiques         = @($tries | Where-Object { $_.'Gravité' -eq 'Critique' }).Count
+        Elevees           = @($tries | Where-Object { $_.'Gravité' -eq 'Élevée' }).Count
+        Moyennes          = @($tries | Where-Object { $_.'Gravité' -eq 'Moyenne' }).Count
+        TransfertAutorise = $transfertAutorise
+        Masquees          = $masqueesDisponibles
     }
 }
 
 # ---------------------------------------------------------------------------------------------
-# Module Microsoft Graph (installé si absent, avant l'ouverture de la fenêtre)
+# Module Exchange Online (installé si absent, avant l'ouverture de la fenêtre)
 # ---------------------------------------------------------------------------------------------
 try {
-    Confirm-Module -Name 'Microsoft.Graph.Authentication'
+    Confirm-Module -Name 'ExchangeOnlineManagement'
 } catch {
-    Write-Host "Impossible d'installer le module Microsoft.Graph.Authentication : $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "Impossible d'installer ou de charger le module ExchangeOnlineManagement : $($_.Exception.Message)" -ForegroundColor Red
     Read-Host 'Appuyez sur Entrée pour fermer'
     exit 1
 }
@@ -774,9 +557,9 @@ try { [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($fal
 # ============================================================================
 $script:App = @{
     Name     = "JESTO"
-    Subtitle = "Licences fantômes · Microsoft 365"
-    Title    = "Licences payées pour des fantômes"
-    Version  = "V1.4"
+    Subtitle = "Règles de transfert · Exchange Online"
+    Title    = "Règles de transfert et fraude au virement"
+    Version  = "V1.2"
 }
 
 # ============================================================================
@@ -1557,38 +1340,33 @@ function New-Texte {
 $script:Resultat = $null
 
 $p1 = Add-Step -Index 1 -NavTitle "Réglages" -NavSub "Options et connexion" `
-    -PageTitle "Licences payées pour des fantômes" `
-    -PageSub "Repérez les licences attribuées à des comptes bloqués ou inactifs depuis 90 jours, et leur coût."
-$p2 = Add-Step -Index 2 -NavTitle "Résultat" -NavSub "Synthèse et rapport" `
-    -PageTitle "Résultat de l'analyse" -PageSub "Synthèse des montants ; le détail compte par compte est dans le rapport."
+    -PageTitle "Règles de transfert et fraude au virement" `
+    -PageSub "Repérez les boîtes mail qui transfèrent ou cachent des messages, signe fréquent d'un compte espionné."
+$p2 = Add-Step -Index 2 -NavTitle "Résultat" -NavSub "Constats et fichier" `
+    -PageTitle "Résultat du contrôle" -PageSub "Constats classés par gravité ; le détail complet est dans le fichier CSV."
 
 # --- Page 1 : réglages
-$cardOrg = New-Card -Parent $p1.Scroll -X 24 -Y 20 -W $CW -H 128 `
-    -Title "Votre organisation" -Subtitle "Les associations bénéficient de tarifs Microsoft spécifiques."
-$chkAssociation = New-Check -Parent $cardOrg -X $CL -Y 68 -W 680 -Text "Mon organisation est une association (offres Microsoft pour les organismes à but non lucratif)"
-New-Texte -Parent $cardOrg -X ($CL + 18) -Y 92 -W 660 -H 30 -Font $F.CardSub -Color $C.TextMuted `
-    -Text "Business Basic est alors compté gratuit (subvention, jusqu'à 300 utilisateurs), Business Standard et Premium au tarif associatif." | Out-Null
-
-$cardRapport = New-Card -Parent $p1.Scroll -X 24 -Y 164 -W $CW -H 118 `
-    -Title "Rapport" -Subtitle "Le rapport HTML sera enregistré dans ce dossier."
-$txtDossier = New-TextField -Parent $cardRapport -X $CL -Y 64 -W 520 -Label "Dossier du rapport" `
+$cardFichier = New-Card -Parent $p1.Scroll -X 24 -Y 20 -W $CW -H 118 `
+    -Title "Fichier de résultats" -Subtitle "Un fichier daté (CSV, s'ouvre dans Excel) sera enregistré dans ce dossier : c'est votre preuve de contrôle."
+$txtDossier = New-TextField -Parent $cardFichier -X $CL -Y 64 -W 520 -Label "Dossier" `
     -Value ([Environment]::GetFolderPath('MyDocuments'))
-$btnParcourir = New-Pill -Parent $cardRapport -Text "Parcourir…" -X 560 -Y 83 -W 150 -H 34 -Kind 'ghost' -BackColor $C.Card -Font $F.PillSmall
+$btnParcourir = New-Pill -Parent $cardFichier -Text "Parcourir…" -X 560 -Y 83 -W 150 -H 34 -Kind 'ghost' -BackColor $C.Card -Font $F.PillSmall
 $btnParcourir.Add_Click({
     $dialogue = [System.Windows.Forms.FolderBrowserDialog]::new()
-    $dialogue.Description = "Choisissez le dossier du rapport"
+    $dialogue.Description = "Choisissez le dossier du fichier de résultats"
     if (Test-Path -LiteralPath $txtDossier.Text) { $dialogue.SelectedPath = $txtDossier.Text }
     if ($dialogue.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { $txtDossier.Text = $dialogue.SelectedPath }
     $dialogue.Dispose()
 })
 
-$cardInfo = New-Card -Parent $p1.Scroll -X 24 -Y 298 -W $CW -H 150 `
-    -Title "Avant de commencer" -Subtitle "Lecture seule : rien n'est modifié dans votre Microsoft 365."
-New-Texte -Parent $cardInfo -X $CL -Y 66 -W 690 -H 78 -Font $F.Base -Color $C.TextDark -Text (
-    "•  Connectez-vous avec un compte administrateur, ou au moins « Lecteur général ».`r`n" +
-    "•  Une fenêtre de connexion Microsoft va s'ouvrir. Si une demande d'autorisation s'affiche, NE cochez PAS " +
-    "« Consentir au nom de votre organisation » : votre accord personnel suffit.`r`n" +
-    "•  L'analyse prend de quelques secondes à quelques minutes selon le nombre de comptes.") | Out-Null
+$cardInfo = New-Card -Parent $p1.Scroll -X 24 -Y 154 -W $CW -H 176 `
+    -Title "Avant de commencer" -Subtitle "Lecture seule : rien n'est modifié ni supprimé dans vos boîtes mail."
+New-Texte -Parent $cardInfo -X $CL -Y 66 -W 690 -H 104 -Font $F.Base -Color $C.TextDark -Text (
+    "•  Connectez-vous avec un compte administrateur Microsoft 365, ou au moins « Lecteur général ».`r`n" +
+    "•  Une fenêtre de connexion Microsoft va s'ouvrir. Aucune demande d'autorisation n'est attendue : " +
+    "si l'une s'affiche, ne cochez pas « Consentir au nom de votre organisation ».`r`n" +
+    "•  Comptez environ une seconde par boîte ; au-delà de 300 boîtes, lecture en parallèle (une seconde connexion, même compte).`r`n" +
+    "•  Si une règle suspecte est trouvée, ne la supprimez pas tout de suite : c'est une preuve.") | Out-Null
 
 # Progression (barre du bas de la page 1)
 $lblEtape = [System.Windows.Forms.Label]::new()
@@ -1613,19 +1391,42 @@ function Set-Progression {
     [System.Windows.Forms.Application]::DoEvents()
 }
 
-$btnAnalyser = New-Pill -Parent $p1.Bar -Text "Se connecter et analyser" -X 552 -Y 11 -W 224 -H 38 -Kind 'primary'
+$btnControler = New-Pill -Parent $p1.Bar -Text "Se connecter et contrôler" -X 552 -Y 11 -W 224 -H 38 -Kind 'primary'
 
 # --- Page 2 : résultat
-$cardSynthese = New-Card -Parent $p2.Scroll -X 24 -Y 20 -W $CW -H 270 `
-    -Title "Synthèse" -Subtitle "Prix publics Microsoft France, HT, engagement annuel."
-$lblTotal = New-Texte -Parent $cardSynthese -X $CL -Y 70 -W 690 -H 30 -Font $F.PageTitle -Color $C.TextDark -Text ""
-$lblTotalAn = New-Texte -Parent $cardSynthese -X $CL -Y 100 -W 690 -H 20 -Font $F.CardSub -Color $C.TextMuted -Text ""
-$lblFantomes = New-Texte -Parent $cardSynthese -X $CL -Y 134 -W 690 -H 22 -Font $F.Input -Text ""
-$lblLibres = New-Texte -Parent $cardSynthese -X $CL -Y 160 -W 690 -H 22 -Font $F.Input -Text ""
-$lblGratuites = New-Texte -Parent $cardSynthese -X $CL -Y 186 -W 690 -H 22 -Font $F.Input -Text ""
-$lblSource = New-Texte -Parent $cardSynthese -X $CL -Y 216 -W 690 -H 44 -Font $F.CardSub -Color $C.TextMuted -Text ""
+$cardSynthese = New-Card -Parent $p2.Scroll -X 24 -Y 20 -W $CW -H 150 `
+    -Title "Synthèse" -Subtitle ""
+$lblVerdict = New-Texte -Parent $cardSynthese -X $CL -Y 48 -W 690 -H 30 -Font $F.PageTitle -Text ""
+$lblCompteurs = New-Texte -Parent $cardSynthese -X $CL -Y 82 -W 690 -H 22 -Font $F.Input -Text ""
+$lblDetails = New-Texte -Parent $cardSynthese -X $CL -Y 106 -W 690 -H 40 -Font $F.CardSub -Color $C.TextMuted -Text ""
 
-$btnOuvrir = New-Pill -Parent $p2.Bar -Text "Ouvrir le rapport" -X 572 -Y 11 -W 204 -H 38 -Kind 'primary'
+$cardListe = New-Card -Parent $p2.Scroll -X 24 -Y 186 -W $CW -H 262 `
+    -Title "Constats" -Subtitle "Critique : transfert vers l'extérieur. Élevée : règle qui supprime ou cache des mails. Moyenne : transfert interne."
+$grille = [System.Windows.Forms.DataGridView]::new()
+$grille.Location = [System.Drawing.Point]::new($CL, 66)
+$grille.Size = [System.Drawing.Size]::new(688, 182)
+$grille.ReadOnly = $true
+$grille.AllowUserToAddRows = $false
+$grille.AllowUserToDeleteRows = $false
+$grille.AllowUserToResizeRows = $false
+$grille.RowHeadersVisible = $false
+$grille.SelectionMode = [System.Windows.Forms.DataGridViewSelectionMode]::FullRowSelect
+$grille.BackgroundColor = $C.Card
+$grille.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+$grille.Font = $F.Base
+$grille.GridColor = $C.CardBorder
+$grille.EnableHeadersVisualStyles = $false
+$grille.ColumnHeadersDefaultCellStyle.BackColor = $C.Sidebar
+$grille.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::White
+$grille.ColumnHeadersDefaultCellStyle.Font = $F.Label
+$grille.AutoSizeColumnsMode = [System.Windows.Forms.DataGridViewAutoSizeColumnsMode]::Fill
+foreach ($colonne in @(@('Gravité', 12), @('Boîte', 26), @('Règle', 16), @('Raison', 46))) {
+    $index = $grille.Columns.Add($colonne[0], $colonne[0])
+    $grille.Columns[$index].FillWeight = $colonne[1]
+}
+$cardListe.Controls.Add($grille)
+
+$btnOuvrir = New-Pill -Parent $p2.Bar -Text "Ouvrir le fichier" -X 572 -Y 11 -W 204 -H 38 -Kind 'primary'
 $btnDossier = New-Pill -Parent $p2.Bar -Text "Ouvrir le dossier" -X 354 -Y 11 -W 204 -H 38 -Kind 'ghost'
 $btnOuvrir.Add_Click({
     if ($script:Resultat -and (Test-Path -LiteralPath $script:Resultat.Chemin)) { Invoke-Item -LiteralPath $script:Resultat.Chemin }
@@ -1636,54 +1437,63 @@ $btnDossier.Add_Click({
 
 function Show-Resultat {
     param($R)
-    $lblTotal.Text = "$(Format-Euro $R.Total) gaspillés par mois"
-    $lblTotalAn.Text = "soit $(Format-Euro ($R.Total * 12)) par an"
-    $lblFantomes.Text = "•  $($R.NbFantomes) compte(s) fantôme(s) licencié(s) : $(Format-Euro $R.CoutFantomes) par mois"
-    $lblLibres.Text = "•  $($R.NbLibres) licence(s) payée(s) non attribuée(s) : $(Format-Euro $R.CoutLibres) par mois"
-    $lblGratuites.Text = if ($R.Associatif) { "•  Licences gratuites (subvention) : $($R.GratuitesFantomes) attribuée(s) à des fantômes, sur $($R.GratuitesAttribuees) attribuées et $($R.GratuitesTotal) obtenues" } else { "" }
-    $source = if ($R.Mode -eq 'Connexions') { "Activité mesurée par la dernière connexion Microsoft Entra ID." } else { "Activité mesurée par le rapport d'activité Microsoft 365 (180 jours), faute de licence Entra ID P1." }
-    if ($R.Anonymise) {
-        $source += " ATTENTION : le rapport d'activité masque les noms des utilisateurs, seuls les comptes bloqués sont comptés (voir le rapport)."
-        $lblSource.ForeColor = $C.Error
+    if ($R.Critiques -gt 0) {
+        $lblVerdict.Text = "$($R.Critiques) transfert(s) vers l'extérieur trouvé(s)"
+        $lblVerdict.ForeColor = $C.Error
+    } elseif ($R.Elevees -gt 0) {
+        $lblVerdict.Text = "$($R.Elevees) règle(s) suspecte(s) à examiner"
+        $lblVerdict.ForeColor = $C.Warn
+    } elseif ($R.Moyennes -gt 0) {
+        $lblVerdict.Text = "Aucun transfert externe, $($R.Moyennes) point(s) à vérifier"
+        $lblVerdict.ForeColor = $C.TextDark
     } else {
-        $lblSource.ForeColor = $C.TextMuted
+        $lblVerdict.Text = "Aucun transfert ni règle suspecte"
+        $lblVerdict.ForeColor = $C.Success
     }
-    $lblSource.Text = $source
+    $lblCompteurs.Text = "$($R.NbBoites) boîte(s) contrôlée(s)  ·  Critique : $($R.Critiques)  ·  Élevée : $($R.Elevees)  ·  Moyenne : $($R.Moyennes)"
+    $details = @()
+    if ($R.TransfertAutorise) { $details += "Une stratégie anti-spam sortante AUTORISE le transfert externe automatique." }
+    else { $details += "Transfert externe automatique bloqué par les stratégies anti-spam sortantes lues." }
+    if ($R.Erreurs -gt 0) { $details += "$($R.Erreurs) boîte(s) n'ont pas pu être lues (voir le journal)." }
+    if (-not $R.Masquees) { $details += "Règles masquées non contrôlées (option non disponible dans le module)." }
+    $lblDetails.Text = $details -join '  '
+    $lblDetails.ForeColor = if ($R.TransfertAutorise -or $R.Erreurs -gt 0) { $C.Warn } else { $C.TextMuted }
+
+    $grille.Rows.Clear()
+    foreach ($constat in $R.Constats) {
+        $index = $grille.Rows.Add($constat.'Gravité', $constat.'Boîte', $constat.'Règle', $constat.'Raison')
+        $couleur = switch ($constat.'Gravité') { 'Critique' { $C.Error } 'Élevée' { $C.Warn } default { $C.TextDark } }
+        $grille.Rows[$index].Cells[0].Style.ForeColor = $couleur
+    }
 }
 
-$btnAnalyser.Add_Click({
-    $btnAnalyser.Enabled = $false
-    $chkAssociation.Enabled = $false
+$btnControler.Add_Click({
+    $btnControler.Enabled = $false
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
     try {
         $dossier = $txtDossier.Text.Trim()
         if (-not $dossier) { $dossier = [Environment]::GetFolderPath('MyDocuments'); $txtDossier.Text = $dossier }
 
-        Set-Progression 5 'Connexion à Microsoft 365'
-        Write-Log "Connexion à Microsoft 365 : une fenêtre Microsoft va s'ouvrir (elle peut apparaître derrière celle-ci)."
-        Write-Log "Si une demande d'autorisation s'affiche, NE cochez PAS « Consentir au nom de votre organisation » : votre accord personnel suffit." "WARN"
-        if (Get-MgContext -ErrorAction SilentlyContinue) { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null }
-        Connect-MgGraph -Scopes @('User.Read.All', 'AuditLog.Read.All', 'Organization.Read.All', 'Reports.Read.All') -NoWelcome -ContextScope Process -ErrorAction Stop
+        Set-Progression 3 'Connexion à Exchange Online'
+        Write-Log "Connexion à Exchange Online : une fenêtre Microsoft va s'ouvrir (elle peut apparaître derrière celle-ci)."
+        Write-Log "Aucune demande d'autorisation n'est attendue ; si l'une s'affiche, ne cochez pas « Consentir au nom de votre organisation »." "WARN"
+        if (Get-ConnectionInformation -ErrorAction SilentlyContinue) { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue | Out-Null }
+        Connect-ExchangeOnline -ShowBanner:$false -ErrorAction Stop
         $form.Activate()
         Write-Log "Connecté." "OK"
 
-        $script:Resultat = Invoke-AnalyseLicences -Association $chkAssociation.Checked -DossierRapport $dossier
-        Set-Progression 100 'Analyse terminée'
-        Write-Log "Rapport enregistré : $($script:Resultat.Chemin)" "OK"
-        if ($script:Resultat.NbGratuitsEcartes -gt 0) {
-            Write-Log "$($script:Resultat.NbGratuitsEcartes) compte(s) ne portant que des licences gratuites ont été écartés." "INFO"
-        }
+        $script:Resultat = Invoke-ControleTransferts -Dossier $dossier
+        Set-Progression 100 'Contrôle terminé'
+        Write-Log "Fichier enregistré : $($script:Resultat.Chemin)" "OK"
         Set-ConnectionState -Connected $true -Tenant $script:Resultat.Tenant
         Show-Resultat -R $script:Resultat
         Select-Page 2
     } catch {
         Set-Progression 0 'Échec'
         Write-Log "Échec : $($_.Exception.Message)" "ERROR"
-        if ($_.ErrorDetails) { Write-Log "$($_.ErrorDetails)" "ERROR" }
     } finally {
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
-        $btnAnalyser.Enabled = $true
-        $chkAssociation.Enabled = $true
+        $btnControler.Enabled = $true
     }
 })
 
@@ -1692,11 +1502,11 @@ $btnAnalyser.Add_Click({
 # ============================================================================
 $form.Add_Shown({
     $form.Activate()
-    Write-Log "Prêt. Choisissez vos réglages puis cliquez sur « Se connecter et analyser »."
+    Write-Log "Prêt. Cliquez sur « Se connecter et contrôler »."
 })
 
 $form.Add_FormClosing({
-    if (Get-MgContext -ErrorAction SilentlyContinue) { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null }
+    if (Get-ConnectionInformation -ErrorAction SilentlyContinue) { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue | Out-Null }
 })
 
 Show-PageCore 1
