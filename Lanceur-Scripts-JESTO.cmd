@@ -1,13 +1,16 @@
 <# :
 @echo off
 rem ==========================================================================
-rem  Lanceur des scripts publics JESTO - version 1.0 - 2026-11-28
+rem  Lanceur des scripts publics JESTO - version 1.2 - 2026-11-28
 rem  https://github.com/JESTO-IT/Scripts_Publics
 rem  Double-cliquez sur ce fichier : un menu liste les scripts disponibles,
-rem  télécharge la dernière version de celui choisi et le lance.
+rem  telecharge la derniere version de celui choisi et le lance.
+rem
+rem  IMPORTANT : cette partie batch doit rester en ASCII pur (aucun accent) et
+rem  sans "chcp" : cmd lit le fichier par position d'octets, et un accent ou un
+rem  changement de page de code decale la lecture des lignes suivantes.
 rem ==========================================================================
 setlocal
-chcp 65001 >nul
 title Scripts JESTO
 set "LAUNCHER=%~f0"
 set "PWSH="
@@ -18,8 +21,8 @@ if not defined PWSH for /f "delims=" %%P in ('where pwsh 2^>nul') do if not defi
 if defined PWSH goto :lancer
 
 echo.
-echo  PowerShell 7 n'est pas installé sur cet ordinateur.
-echo  Il est nécessaire pour lancer les scripts JESTO.
+echo  PowerShell 7 n'est pas installe sur cet ordinateur.
+echo  Il est necessaire pour lancer les scripts JESTO.
 echo.
 where winget >nul 2>&1
 if errorlevel 1 goto :sanswinget
@@ -47,7 +50,7 @@ goto :fin
 
 :refus
 echo.
-echo  Installation annulée. Les scripts ne peuvent pas être lancés sans PowerShell 7.
+echo  Installation annulee. Les scripts ne peuvent pas etre lances sans PowerShell 7.
 goto :fin
 
 :lancer
@@ -82,7 +85,8 @@ function Show-Bandeau {
 Show-Bandeau
 Write-Host '  Recherche des scripts disponibles...' -ForegroundColor Gray
 try {
-    $contenu = Invoke-RestMethod -Uri "https://api.github.com/repos/$Proprietaire/$Depot/contents?ref=$Branche" -Headers $Entetes -TimeoutSec 30
+    # Arborescence complète du dépôt : les scripts peuvent être rangés dans des dossiers (365, Réseau...)
+    $arbre = Invoke-RestMethod -Uri "https://api.github.com/repos/$Proprietaire/$Depot/git/trees/$($Branche)?recursive=1" -Headers $Entetes -TimeoutSec 30
 } catch {
     Write-Host ''
     Write-Host '  Impossible de récupérer la liste des scripts.' -ForegroundColor Red
@@ -91,7 +95,16 @@ try {
     return
 }
 
-$scripts = @($contenu | Where-Object { $_.type -eq 'file' -and $_.name -like '*.ps1' } | Sort-Object -Property name)
+$scripts = @($arbre.tree | Where-Object { $_.type -eq 'blob' -and $_.path -like '*.ps1' } | ForEach-Object {
+    $segments = $_.path -split '/'
+    $nomFichier = $segments[-1]
+    [pscustomobject]@{
+        Dossier = if ($segments.Count -gt 1) { ($segments[0..($segments.Count - 2)] -join ' / ') } else { 'Général' }
+        Fichier = $nomFichier
+        Libelle = $nomFichier -replace '\.ps1$', '' -replace '_v\d+(\.\d+)*$', '' -replace '[-_]', ' '
+        Url     = 'https://raw.githubusercontent.com/{0}/{1}/{2}/{3}' -f $Proprietaire, $Depot, $Branche, (($segments | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/')
+    }
+} | Sort-Object -Property Dossier, Libelle)
 if ($scripts.Count -eq 0) {
     Write-Host ''
     Write-Host '  Aucun script disponible pour le moment.' -ForegroundColor Yellow
@@ -102,9 +115,14 @@ while ($true) {
     Show-Bandeau
     Write-Host '  Choisissez un script :' -ForegroundColor White
     Write-Host ''
+    $dossierCourant = $null
     for ($i = 0; $i -lt $scripts.Count; $i++) {
-        $nom = $scripts[$i].name -replace '\.ps1$', '' -replace '_v\d+(\.\d+)*$', '' -replace '[-_]', ' '
-        Write-Host ('   {0,2}. {1}' -f ($i + 1), $nom)
+        if ($scripts[$i].Dossier -ne $dossierCourant) {
+            $dossierCourant = $scripts[$i].Dossier
+            Write-Host ''
+            Write-Host "  $dossierCourant" -ForegroundColor DarkCyan
+        }
+        Write-Host ('   {0,2}. {1}' -f ($i + 1), $scripts[$i].Libelle)
     }
     Write-Host ''
     Write-Host '    0. Quitter'
@@ -121,12 +139,12 @@ while ($true) {
 
     $script = $scripts[$numero - 1]
     if (-not (Test-Path -LiteralPath $DossierTemp)) { New-Item -Path $DossierTemp -ItemType Directory -Force | Out-Null }
-    $chemin = Join-Path -Path $DossierTemp -ChildPath $script.name
+    $chemin = Join-Path -Path $DossierTemp -ChildPath $script.Fichier
 
     try {
         Write-Host ''
-        Write-Host "  Téléchargement de la dernière version de $($script.name)..." -ForegroundColor Gray
-        Invoke-WebRequest -Uri $script.download_url -OutFile $chemin -Headers $Entetes -TimeoutSec 60
+        Write-Host "  Téléchargement de la dernière version de $($script.Fichier)..." -ForegroundColor Gray
+        Invoke-WebRequest -Uri $script.Url -OutFile $chemin -Headers $Entetes -TimeoutSec 60
         Write-Host '  Lancement du script.' -ForegroundColor Gray
         Write-Host ''
         & (Join-Path -Path $PSHOME -ChildPath 'pwsh.exe') -NoLogo -NoProfile -ExecutionPolicy Bypass -File $chemin
