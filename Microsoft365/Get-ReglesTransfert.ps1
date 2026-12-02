@@ -31,7 +31,7 @@
     Traitez le compte (sessions, mot de passe, double authentification, journaux de connexion).
 
 .NOTES
-    Version   : 1.9 – 2026-11-28
+    Version   : 2.0 – 2026-12-02
     Auteur    : Jesto Informatique – www.jesto.fr
     Prérequis : Windows, PowerShell 7.6 ou plus. Aucun droit administrateur sur le PC.
                 Module ExchangeOnlineManagement (installé automatiquement pour l'utilisateur courant ;
@@ -55,7 +55,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
 }
 
 $ErrorActionPreference = 'Stop'
-$VersionScript = '1.9'
+$VersionScript = '2.0'
 
 # Dossiers peu consultés où un attaquant cache les mails (noms français et anglais).
 # Comparaison sur le NOM EXACT du dossier (dernier élément du chemin) : « Notes Internes » ou
@@ -496,6 +496,7 @@ function Invoke-ControleTransferts {
     $organisation = Get-OrganizationConfig
     $nomTenant = if ($organisation.DisplayName) { [string]$organisation.DisplayName } else { [string]$organisation.Name }
     Write-Log "Organisation : $nomTenant"
+    Set-StatutConnexion -Libelle $nomTenant
 
     $domaines = @(Get-AcceptedDomain | ForEach-Object { ([string]$_.DomainName).ToLowerInvariant() })
     Write-Log "Domaines acceptés : $($domaines -join ', ')"
@@ -778,7 +779,7 @@ $script:App = @{
     Name     = "JESTO"
     Subtitle = "Règles de transfert · Exchange Online"
     Title    = "Règles de transfert et fraude au virement"
-    Version  = "V1.9"
+    Version  = "V2.0"
 }
 
 # ============================================================================
@@ -1488,6 +1489,15 @@ function Set-ConnectionState {
     foreach ($n in $script:NavItems) { $n.Invalidate() }
 }
 
+# Indicateur « Connecté » de la barre latérale, sans déverrouiller la page Résultat
+function Set-StatutConnexion {
+    param([string]$Libelle)
+    $statusBlock.Tag.Connected = $true
+    $statusBlock.Tag.Tenant = $Libelle
+    $statusBlock.Invalidate()
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
 # ============================================================================
 #  ===================  A PERSONNALISER (logique du script)  =================
 # ============================================================================
@@ -1679,6 +1689,8 @@ $btnControler.Add_Click({
             $form.Activate()
         }
         Write-Log "Connecté." "OK"
+        $infoConnexion = @(Get-ConnectionInformation -ErrorAction SilentlyContinue)[0]
+        Set-StatutConnexion -Libelle $(if ($infoConnexion -and $infoConnexion.UserPrincipalName) { [string]$infoConnexion.UserPrincipalName } else { 'Exchange Online' })
 
         $script:Resultat = Invoke-ControleTransferts -Dossier $dossier
         Set-Progression 100 'Contrôle terminé'
