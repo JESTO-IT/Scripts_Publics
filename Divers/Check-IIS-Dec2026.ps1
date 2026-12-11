@@ -56,9 +56,10 @@
     powershell.exe -ExecutionPolicy Bypass -File .\Check-IIS-Dec2026.ps1
 
 .NOTES
-    Version : 1.0 - 2026-12-11 (reprend Check-NemesIIS v2.0 ; ajoute l'heure exacte d'installation
-              des mises a jour, la date de chaque copie de System.Web.dll et la comparaison avec le
-              dernier demarrage)
+    Version : 1.1 - 2026-12-11 (v1.1 : copies de System.Web.dll en retard regroupees par famille,
+              renommages de fichiers en attente retires du rapport ; v1.0 : reprend Check-NemesIIS v2.0,
+              heure exacte d'installation des mises a jour, date de chaque copie de System.Web.dll,
+              comparaison avec le dernier demarrage)
     Auteur  : Jesto Informatique
     Contexte : serveur Windows, Windows PowerShell 5.1 ou PowerShell 7, administrateur requis.
               Fichier 100 % ASCII (messages sans accents) pour rester lisible quel que soit l'encodage.
@@ -72,7 +73,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$scriptVersion = '1.0'
+$scriptVersion = '1.1'
 $sinceDate = [datetime]::ParseExact($Since, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
 $runStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $reportFolder = Join-Path -Path $OutputFolder -ChildPath ("{0}-{1}" -f $env:COMPUTERNAME, $runStamp)
@@ -294,9 +295,7 @@ $hotfixIds = @($hotfixes | ForEach-Object { $_.HotFixID })
 $rebootCbs = Test-Path -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
 $rebootWu = Test-Path -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
 $rebootPending = $rebootCbs -or $rebootWu
-$pendingRename = [bool](Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue)
 $info['Redemarrage en attente'] = if ($rebootPending) { 'OUI (CBS={0}, WindowsUpdate={1})' -f $rebootCbs, $rebootWu } else { 'non' }
-if ($pendingRename) { $info['Redemarrage en attente'] += ' ; renommages de fichiers en attente' }
 $info['Fuseau horaire du serveur'] = "{0} (journaux IIS horodates en UTC)" -f (Get-TimeZone -ErrorAction SilentlyContinue).Id
 
 # Heure exacte d'installation des mises a jour : historique Windows Update et journal Setup (Servicing)
@@ -485,7 +484,7 @@ foreach ($dllPath in $systemWebPaths) {
     $ok = ($null -ne $expected) -and (Test-VersionAtLeast -Actual $dllVersion -Expected $expected)
     $dllDate = (Get-Item -Path $dllPath -ErrorAction SilentlyContinue).LastWriteTime.ToString('yyyy-MM-dd HH:mm')
     $webDllText += ("{0} = {1} du {2} ({3})" -f ($dllPath -replace [regex]::Escape($env:WINDIR), '%WINDIR%'), $dllVersion, $dllDate, $(if ($ok) { 'OK' } else { "corrigee : $expected" }))
-    if (-not $ok) { $webDllLate += "$dllPath ($dllVersion < $expected)" }
+    if (-not $ok) { $webDllLate += [PSCustomObject]@{ Famille = $(if ($dllVersion -like '2.*') { 'ASP.NET 2.0/3.5' } else { 'ASP.NET 4.x' }); Version = $dllVersion; Attendu = $expected } }
 }
 $info['System.Web.dll (toutes copies)'] = if ($webDllText) { $webDllText -join ' | ' } else { 'aucune copie trouvee' }
 $netKbs = 'KB5137282', 'KB5137284', 'KB5137285', 'KB5137287', 'KB5137288', 'KB5137289', 'KB5137290', 'KB5137295', 'KB5134786', 'KB5139772'
@@ -505,7 +504,10 @@ if (-not $iisInstalled -or -not $aspNetInstalled) {
     if ($rebootPending) { Add-Finding 'ELEVE' 'Correctif NemesIIS' 'Redemarrage en attente apres mise a jour.' }
 } else {
     $verdicts['NemesIIS (CVE-2026-142748)'] = if ($netKbFound -or $rebootPending) { 'NON CORRIGE (mise a jour presente ou en cours) : redemarrer puis relancer ce script.' } else { 'EXPOSE : mise a jour .NET Framework du 08/12/2026 absente.' }
-    foreach ($late in $webDllLate) { Add-Finding 'CRITIQUE' 'Correctif NemesIIS' "Copie de System.Web.dll en retard : $late" }
+    foreach ($group in @($webDllLate | Group-Object -Property Famille)) {
+        $versions = ($group.Group | ForEach-Object { $_.Version } | Sort-Object -Unique) -join ', '
+        Add-Finding 'CRITIQUE' 'Correctif NemesIIS' ("System.Web.dll {0} en retard : {1} copie(s) en {2}, version corrigee {3} (detail dans System.Web.dll toutes copies)." -f $group.Name, $group.Count, $versions, $group.Group[0].Attendu)
+    }
 }
 
 # --- iis2bleed et CVE-2026-105519 : build Windows (UBR) et KB
