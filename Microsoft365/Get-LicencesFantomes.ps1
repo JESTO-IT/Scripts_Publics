@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Licences Microsoft 365 payées pour des « fantômes » : comptes bloqués ou inactifs depuis 90 jours,
     licences non attribuées, et coût mensuel gaspillé, dans un rapport HTML.
@@ -20,8 +20,15 @@
     Business Standard et Premium au tarif associatif ; le rapport compte les licences gratuites
     occupées par des fantômes.
 
+    Boîtes à convertir : un compte fantôme dont la boîte aux lettres est une boîte utilisateur de
+    moins de 50 Go sans archive, et qui ressemble à une boîte de service (nom) ou ne s'est jamais
+    connecté, est signalé « à convertir en boîte partagée » (licence inutile, sans perte de données).
+
 .NOTES
-    Version   : 1.9 – 2026-12-02
+    Version   : 1.10 – 2026-12-15
+                1.10 : masquage des noms dans le rapport des boîtes aux lettres détecté et signalé ;
+                       connexions échouées plus prises pour de l'activité (repli limité aux dates
+                       antérieures au 01/12/2023) ; recommandation « à convertir en boîte partagée ».
     Auteur    : Jesto Informatique – www.jesto.fr
     Prérequis : Windows, PowerShell 7.2 ou plus. Aucun droit administrateur sur le PC.
                 Module Microsoft.Graph.Authentication (installé automatiquement pour l'utilisateur courant ;
@@ -41,10 +48,27 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
 }
 
 $ErrorActionPreference = 'Stop'
-$VersionScript = '1.9'
+$VersionScript = '1.10'
 $DateReleveTarifs = '28/11/2026'
 $CultureFr = [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR')
 $JoursInactivite = 90
+
+# lastSuccessfulSignInDateTime n'est renseigné par Entra ID que depuis le 01/12/2023 (non rétroactif).
+# Avant cette date, seule la dernière tentative (réussie ou non) est connue.
+$DebutConnexionsReussies = [datetime]::new(2023, 12, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+
+# Taille maximale d'une boîte partagée sans licence (hors archive en ligne)
+$LimiteBoitePartageeGo = 50
+
+# Mots qui signalent une boîte de service (comparés aux mots du nom affiché et de l'adresse)
+$MotsBoiteService = @(
+    'visio', 'visioconference', 'salle', 'salles', 'room', 'reunion', 'meeting', 'contact', 'info', 'infos',
+    'accueil', 'reception', 'planning', 'postmaster', 'noreply', 'archive', 'archives',
+    'compta', 'comptabilite', 'facturation', 'factures', 'support', 'helpdesk', 'scan', 'scanner',
+    'imprimante', 'domotique', 'chantier', 'chantiers', 'projet', 'projets', 'interne', 'commun',
+    'partage', 'secretariat', 'standard', 'commande', 'commandes', 'devis', 'sav', 'rh', 'recrutement',
+    'direction', 'agence', 'service', 'equipe', 'test', 'collab', 'notification', 'notifications', 'alertes'
+)
 
 # Prix personnalisés (facultatif, pour utilisateurs avertis) : € HT / utilisateur / mois, par code de licence.
 # Exemple : $PrixLicences = @{ 'SPB' = 17.50 }
@@ -250,6 +274,34 @@ function Format-Date {
     return $Date.ToLocalTime().ToString('dd/MM/yyyy', $CultureFr)
 }
 
+# Vrai si le nom affiché ou l'adresse ressemble à une boîte de service (visio, planning, postmaster…)
+function Test-NomBoiteService {
+    param([string]$Nom, [string]$Upn)
+
+    $partieLocale = ($Upn -split '@')[0]
+    $texte = ("$Nom $partieLocale").ToLowerInvariant().Normalize([System.Text.NormalizationForm]::FormD)
+    $texte = [regex]::Replace($texte, '\p{Mn}', '')                     # accents retirés
+    $mots = @([regex]::Split($texte, '[^a-z]+') | Where-Object { $_ })
+    foreach ($mot in $mots) {
+        if ($mot -in $MotsBoiteService) { return $true }
+    }
+    $localeCollee = [regex]::Replace($partieLocale.ToLowerInvariant(), '[^a-z]', '')
+    return ($localeCollee -in @('noreply', 'donotreply', 'nepasrepondre'))
+}
+
+# Action conseillée pour un compte fantôme (rapport HTML et export CSV)
+function Get-ActionConseillee {
+    param($Compte)
+
+    if ($Compte.AConvertir) { return 'Convertir en boîte partagée' }
+    if ($Compte.Statut -eq 'EchecsSeuls') { return 'Vérifier les tentatives de connexion échouées, puis retirer la licence' }
+    if ($Compte.Boite -and ($Compte.Boite.TailleGo -ge $LimiteBoitePartageeGo -or $Compte.Boite.Archive)) {
+        return 'Boîte de plus de 50 Go ou archivée : sauvegarder avant de retirer la licence'
+    }
+    if ($Compte.Statut -eq 'Bloque') { return 'Convertir ou sauvegarder la boîte, puis retirer la licence' }
+    return "Vérifier l’usage, puis retirer la licence"
+}
+
 # ---------------------------------------------------------------------------------------------
 # Analyse complète (appelée par le bouton de l'interface, une fois connecté)
 # ---------------------------------------------------------------------------------------------
@@ -360,24 +412,39 @@ function Invoke-AnalyseLicences {
     Set-Progression 60 'Lecture des boîtes aux lettres'
     Write-Log 'Lecture du rapport des boîtes aux lettres...' 'INFO'
     # Boîtes partagées et ressources licenciées (rapport d'utilisation des boîtes aux lettres)
+    # Toutes les boîtes (utilisateur comprises) sont gardées dans $boitesParUpn : taille et archive servent
+    # à repérer les boîtes à convertir en boîte partagée.
     $boitesPartagees = @{}
+    $boitesParUpn = @{}
     $noteBoites = ''
+    $boitesAnonymisees = $false
     try {
         $lignesBoites = Get-RapportGraph -Rapport "getMailboxUsageDetail(period='D7')"
         foreach ($ligne in $lignesBoites) {
+            if ([string]$ligne.'Is Deleted' -eq 'True') { continue }
+            $upnBoite = ([string]$ligne.'User Principal Name').ToLowerInvariant()
+            if (-not $upnBoite) { continue }
             $type = [string]$ligne.'Recipient Type'
-            if ($type -in @('Shared', 'Room', 'Equipment')) {
-                $octets = 0.0
-                [double]::TryParse([string]$ligne.'Storage Used (Byte)', [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$octets) | Out-Null
-                $boitesPartagees[([string]$ligne.'User Principal Name').ToLowerInvariant()] = [pscustomobject]@{
-                    Type    = $type
-                    TailleGo = [math]::Round($octets / 1GB, 1)
-                    Archive = ([string]$ligne.'Has Archive' -eq 'True')
-                }
+            $octets = 0.0
+            [double]::TryParse([string]$ligne.'Storage Used (Byte)', [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$octets) | Out-Null
+            $boite = [pscustomobject]@{
+                Type     = $type
+                TailleGo = [math]::Round($octets / 1GB, 1)
+                Archive  = ([string]$ligne.'Has Archive' -eq 'True')
             }
+            $boitesParUpn[$upnBoite] = $boite
+            if ($type -in @('Shared', 'Room', 'Equipment')) { $boitesPartagees[$upnBoite] = $boite }
+        }
+        # Noms masqués (réglage « Afficher des noms masqués » des rapports) : aucune adresse ne correspond
+        $correspondancesBoites = @($licencies | Where-Object { $boitesParUpn.ContainsKey(([string]$_['userPrincipalName']).ToLowerInvariant()) }).Count
+        if ($lignesBoites.Count -gt 0 -and $correspondancesBoites -eq 0) {
+            $boitesAnonymisees = $true
+            $boitesPartagees = @{}
+            $boitesParUpn = @{}
+            Write-Log "Le rapport des boîtes aux lettres masque les noms : boîtes partagées et salles non reconnues." 'WARN'
         }
     } catch {
-        $noteBoites = "Le rapport d'utilisation des boîtes aux lettres n'a pas pu être lu : les boîtes partagées licenciées ne sont pas distinguées."
+        $noteBoites = "Le rapport d'utilisation des boîtes aux lettres n'a pas pu être lu : les boîtes partagées licenciées ne sont pas distinguées et les boîtes à convertir ne sont pas repérées."
     }
 
     # -----------------------------------------------------------------------------------------
@@ -393,6 +460,7 @@ function Invoke-AnalyseLicences {
         Inactif              = "Inactif depuis plus de $JoursInactivite jours"
         JamaisConnecte       = $libelleSansActivite
         RecentJamaisConnecte = "Créé il y a moins de $JoursInactivite jours, jamais connecté"
+        EchecsSeuls          = 'Aucune connexion réussie depuis le 01/12/2023 (seulement des tentatives échouées)'
         Inconnu              = 'Activité inconnue'
         BoitePartagee        = 'Boîte partagée ou ressource'
         Actif                = 'Actif'
@@ -405,15 +473,25 @@ function Invoke-AnalyseLicences {
 
         $activiteConnue = $true
         $derniere = $null
+        $echecsSeuls = $false
         if ($modeActivite -eq 'Connexions') {
             $connexions = $utilisateur['signInActivity']
             if ($connexions) {
                 $derniere = ConvertTo-DateUtc -Valeur $connexions['lastSuccessfulSignInDateTime']
                 if (-not $derniere) {
-                    $derniere = Get-DatePlusRecente -Dates @(
+                    # Dernière tentative, réussie OU échouée. Retenue seulement si elle est antérieure au
+                    # 01/12/2023 (avant que la dernière connexion réussie soit enregistrée). Après cette date,
+                    # une tentative sans connexion réussie est un échec (mot de passe essayé par un tiers…) :
+                    # ce n'est pas de l'activité.
+                    $tentative = Get-DatePlusRecente -Dates @(
                         (ConvertTo-DateUtc -Valeur $connexions['lastSignInDateTime']),
                         (ConvertTo-DateUtc -Valeur $connexions['lastNonInteractiveSignInDateTime'])
                     )
+                    if ($tentative -and $tentative -lt $DebutConnexionsReussies) {
+                        $derniere = $tentative
+                    } elseif ($tentative) {
+                        $echecsSeuls = $true
+                    }
                 }
             }
         } else {
@@ -431,6 +509,8 @@ function Invoke-AnalyseLicences {
             $statut = 'Actif'
         } elseif (-not $derniere -and $creation -and $creation -ge $limite) {
             $statut = 'RecentJamaisConnecte'
+        } elseif ($echecsSeuls) {
+            $statut = 'EchecsSeuls'
         } elseif (-not $derniere) {
             $statut = 'JamaisConnecte'
         } else {
@@ -469,6 +549,8 @@ function Invoke-AnalyseLicences {
             PrixInconnu   = [bool](@($licences | Where-Object { $null -eq $_.Prix }).Count -gt 0)
             ParGroupe     = [bool](@($licences | Where-Object { $_.ParGroupe }).Count -gt 0)
             BoitePartagee = if ($boitesPartagees.ContainsKey($cle)) { $boitesPartagees[$cle] } else { $null }
+            Boite         = if ($boitesParUpn.ContainsKey($cle)) { $boitesParUpn[$cle] } else { $null }
+            AConvertir    = $false
         }
     }
     $comptes = @($comptes)
@@ -478,8 +560,21 @@ function Invoke-AnalyseLicences {
     $seulementGratuites = @($comptes | Where-Object { @($_.Licences | Where-Object { -not ($_.Gratuit -and -not $_.Associatif) }).Count -eq 0 })
     $comptes = @($comptes | Where-Object { @($_.Licences | Where-Object { -not ($_.Gratuit -and -not $_.Associatif) }).Count -gt 0 })
 
-    $statutsFantomes = @('Bloque', 'Inactif', 'JamaisConnecte')
+    $statutsFantomes = @('Bloque', 'Inactif', 'JamaisConnecte', 'EchecsSeuls')
     $fantomes = @($comptes | Where-Object { $_.Statut -in $statutsFantomes } | Sort-Object -Property Cout -Descending)
+
+    # Boîtes à convertir en boîte partagée : boîte utilisateur de moins de 50 Go sans archive, qui
+    # ressemble à une boîte de service ou dont le compte ne s'est jamais connecté (boîte consultée par d'autres)
+    foreach ($compte in $fantomes) {
+        $boite = $compte.Boite
+        if ($null -eq $boite -or $boite.Type -in @('Shared', 'Room', 'Equipment')) { continue }
+        if ($boite.TailleGo -ge $LimiteBoitePartageeGo -or $boite.Archive) { continue }
+        if ($compte.Statut -eq 'JamaisConnecte' -or (Test-NomBoiteService -Nom $compte.Nom -Upn $compte.Upn)) {
+            $compte.AConvertir = $true
+        }
+    }
+    $aConvertir = @($fantomes | Where-Object { $_.AConvertir })
+    $coutAConvertir = [double](($aConvertir | Measure-Object -Property Cout -Sum).Sum)
     $aSurveiller = @($comptes | Where-Object { $_.Statut -in @('RecentJamaisConnecte', 'Inconnu') })
     $partagees = @($comptes | Where-Object { $_.Statut -eq 'BoitePartagee' })
     $coutFantomes = [double](($fantomes | Measure-Object -Property Cout -Sum).Sum)
@@ -628,6 +723,9 @@ td { overflow-wrap: anywhere; }
     if ($rapportAnonymise) {
         [void]$html.Append("<div class=`"card alerte`"><strong>Activité non exploitable :</strong> le rapport d’activité Microsoft 365 masque les noms des utilisateurs. Seuls les comptes bloqués sont comptés. Pour obtenir l’analyse complète, désactivez le masquage dans le Centre d’administration Microsoft 365 (Paramètres &gt; Paramètres de l’organisation &gt; Rapports), puis relancez le script.</div>`n")
     }
+    if ($boitesAnonymisees) {
+        [void]$html.Append("<div class=`"card alerte`"><strong>Boîtes aux lettres non identifiées :</strong> le rapport des boîtes aux lettres masque les noms des utilisateurs. Les boîtes partagées et les salles ne sont pas reconnues : une boîte partagée sous licence (connexion bloquée par défaut) apparaît comme « Compte bloqué », et les boîtes à convertir en boîte partagée ne sont pas repérées. Désactivez le masquage dans le Centre d’administration Microsoft 365 (Paramètres &gt; Paramètres de l’organisation &gt; Rapports), puis relancez le script.</div>`n")
+    }
 
     # Synthèse
     [void]$html.Append("<div class=`"kpis`">")
@@ -639,13 +737,16 @@ td { overflow-wrap: anywhere; }
     }
     [void]$html.Append("</div>`n")
     [void]$html.Append("<p class=`"muted`">Activité mesurée par : $(Get-TexteHtml $sourceActivite). Montants calculés aux prix publics Microsoft France, HT, engagement annuel (relevé du $DateReleveTarifs), hors licences dont le prix n’est pas connu.</p>`n")
+    if ($aConvertir.Count -gt 0) {
+        [void]$html.Append("<div class=`"card`"><strong>$($aConvertir.Count) boîte(s) à convertir en boîte partagée</strong>, pour $(Format-Euro $coutAConvertir) par mois : boîtes de service ou jamais utilisées en direct, de moins de $LimiteBoitePartageeGo Go et sans archive. Une fois convertie, une boîte partagée garde son contenu et ses accès, sans licence. À vérifier avant : qu’aucun appareil ou logiciel ne s’authentifie avec ce compte pour envoyer des mails (scanner, application).</div>`n")
+    }
 
     # Comptes fantômes
     [void]$html.Append("<h2>Comptes fantômes ($($fantomes.Count))</h2>`n")
     if ($fantomes.Count -eq 0) {
         [void]$html.Append("<p>Aucun compte bloqué ou inactif ne porte de licence.</p>`n")
     } else {
-        [void]$html.Append("<div class=`"table-wrap`"><table><thead><tr><th>Nom</th><th>Compte</th><th>Situation</th><th>Dernière activité</th><th>Licences</th><th>Attribution</th><th class=`"num`">Coût / mois</th></tr></thead><tbody>`n")
+        [void]$html.Append("<div class=`"table-wrap`"><table><thead><tr><th>Nom</th><th>Compte</th><th>Situation</th><th>Dernière activité</th><th>Licences</th><th>Attribution</th><th>Action conseillée</th><th class=`"num`">Coût / mois</th></tr></thead><tbody>`n")
         foreach ($compte in $fantomes) {
             $listeLicences = ($compte.Licences | ForEach-Object {
                 $texte = Get-TexteHtml $_.Nom
@@ -655,7 +756,8 @@ td { overflow-wrap: anywhere; }
             $derniereTexte = if ($compte.Derniere) { "$(Format-Date $compte.Derniere) <span class=`"muted`">($($compte.Jours) j)</span>" } else { '—' }
             $attribution = if ($compte.ParGroupe) { 'Par groupe <span class="muted">(retirer du groupe)</span>' } else { 'Directe' }
             $cout = (Format-Euro $compte.Cout) + $(if ($compte.PrixInconnu) { ' <span class="muted">+ ?</span>' } else { '' })
-            [void]$html.Append("<tr><td>$(Get-TexteHtml $compte.Nom)</td><td>$(Get-TexteHtml $compte.Upn)</td><td>$(Get-TexteHtml $libelles[$compte.Statut])</td><td>$derniereTexte</td><td>$listeLicences</td><td>$attribution</td><td class=`"num`">$cout</td></tr>`n")
+            $action = Get-TexteHtml (Get-ActionConseillee -Compte $compte)
+            [void]$html.Append("<tr><td>$(Get-TexteHtml $compte.Nom)</td><td>$(Get-TexteHtml $compte.Upn)</td><td>$(Get-TexteHtml $libelles[$compte.Statut])</td><td>$derniereTexte</td><td>$listeLicences</td><td>$attribution</td><td>$action</td><td class=`"num`">$cout</td></tr>`n")
         }
         [void]$html.Append("</tbody></table></div>`n")
     }
@@ -764,6 +866,7 @@ td { overflow-wrap: anywhere; }
                 'Jours sans activité' = $compte.Jours
                 'Licences'            = (($compte.Licences | ForEach-Object { $_.Nom }) -join ', ')
                 'Attribution'         = $(if ($compte.ParGroupe) { 'Par groupe' } else { 'Directe' })
+                'Action conseillée'   = $(if ($categorie.Titre -eq 'Compte fantôme') { Get-ActionConseillee -Compte $compte } else { '' })
                 'Coût mensuel HT (€)' = $compte.Cout.ToString('N2', $CultureFr)
                 'Prix inconnu'        = $(if ($compte.PrixInconnu) { 'Oui' } else { '' })
             })
@@ -779,6 +882,7 @@ td { overflow-wrap: anywhere; }
             'Jours sans activité' = ''
             'Licences'            = $ligne.Code
             'Attribution'         = ''
+            'Action conseillée'   = 'Réduire le nombre de licences (au renouvellement si engagement annuel)'
             'Coût mensuel HT (€)' = ([double]$ligne.Cout).ToString('N2', $CultureFr)
             'Prix inconnu'        = ''
         })
@@ -790,6 +894,9 @@ td { overflow-wrap: anywhere; }
         Chemin              = $cheminRapport
         Mode                = $modeActivite
         Anonymise           = $rapportAnonymise
+        BoitesAnonymisees   = $boitesAnonymisees
+        NbAConvertir        = $aConvertir.Count
+        CoutAConvertir      = $coutAConvertir
         NbFantomes          = $fantomes.Count
         CoutFantomes        = $coutFantomes
         NbLibres            = [int](($nonAttribuees | Measure-Object -Property Libres -Sum).Sum + 0)
@@ -826,7 +933,7 @@ $script:App = @{
     Name     = "JESTO"
     Subtitle = "Licences fantômes · Microsoft 365"
     Title    = "Licences payées pour des fantômes"
-    Version  = "V1.9"
+    Version  = "V1.10"
 }
 
 # ============================================================================
@@ -1624,14 +1731,15 @@ function Set-Progression {
 $btnAnalyser = New-Pill -Parent $p1.Bar -Text "Se connecter et analyser" -X 552 -Y 11 -W 224 -H 38 -Kind 'primary'
 
 # --- Page 2 : résultat
-$cardSynthese = New-Card -Parent $p2.Scroll -X 24 -Y 20 -W $CW -H 270 `
+$cardSynthese = New-Card -Parent $p2.Scroll -X 24 -Y 20 -W $CW -H 316 `
     -Title "Synthèse" -Subtitle "Prix publics Microsoft France, HT, engagement annuel."
 $lblTotal = New-Texte -Parent $cardSynthese -X $CL -Y 70 -W 690 -H 30 -Font $F.PageTitle -Color $C.TextDark -Text ""
 $lblTotalAn = New-Texte -Parent $cardSynthese -X $CL -Y 100 -W 690 -H 20 -Font $F.CardSub -Color $C.TextMuted -Text ""
 $lblFantomes = New-Texte -Parent $cardSynthese -X $CL -Y 134 -W 690 -H 22 -Font $F.Input -Text ""
-$lblLibres = New-Texte -Parent $cardSynthese -X $CL -Y 160 -W 690 -H 22 -Font $F.Input -Text ""
-$lblGratuites = New-Texte -Parent $cardSynthese -X $CL -Y 186 -W 690 -H 22 -Font $F.Input -Text ""
-$lblSource = New-Texte -Parent $cardSynthese -X $CL -Y 216 -W 690 -H 44 -Font $F.CardSub -Color $C.TextMuted -Text ""
+$lblConvertir = New-Texte -Parent $cardSynthese -X ($CL + 18) -Y 158 -W 672 -H 22 -Font $F.Base -Color $C.TextMuted -Text ""
+$lblLibres = New-Texte -Parent $cardSynthese -X $CL -Y 184 -W 690 -H 22 -Font $F.Input -Text ""
+$lblGratuites = New-Texte -Parent $cardSynthese -X $CL -Y 210 -W 690 -H 22 -Font $F.Input -Text ""
+$lblSource = New-Texte -Parent $cardSynthese -X $CL -Y 240 -W 690 -H 70 -Font $F.CardSub -Color $C.TextMuted -Text ""
 
 
 function Export-ResultatCsv {
@@ -1668,11 +1776,17 @@ function Show-Resultat {
     $lblTotal.Text = "$(Format-Euro $R.Total) gaspillés par mois"
     $lblTotalAn.Text = "soit $(Format-Euro ($R.Total * 12)) par an"
     $lblFantomes.Text = "•  $($R.NbFantomes) compte(s) fantôme(s) licencié(s) : $(Format-Euro $R.CoutFantomes) par mois"
+    $lblConvertir.Text = if ($R.NbAConvertir -gt 0) { "dont $($R.NbAConvertir) boîte(s) à convertir en boîte partagée : $(Format-Euro $R.CoutAConvertir) par mois" } else { "" }
     $lblLibres.Text = "•  $($R.NbLibres) licence(s) payée(s) non attribuée(s) : $(Format-Euro $R.CoutLibres) par mois"
     $lblGratuites.Text = if ($R.Associatif) { "•  Licences gratuites (subvention) : $($R.GratuitesFantomes) attribuée(s) à des fantômes, sur $($R.GratuitesAttribuees) attribuées et $($R.GratuitesTotal) obtenues" } else { "" }
     $source = if ($R.Mode -eq 'Connexions') { "Activité mesurée par la dernière connexion Microsoft Entra ID." } else { "Activité mesurée par le rapport d'activité Microsoft 365 (180 jours), faute de licence Entra ID P1." }
     if ($R.Anonymise) {
         $source += " ATTENTION : le rapport d'activité masque les noms des utilisateurs, seuls les comptes bloqués sont comptés (voir le rapport)."
+    }
+    if ($R.BoitesAnonymisees) {
+        $source += " ATTENTION : le rapport des boîtes aux lettres masque les noms, les boîtes partagées sous licence peuvent apparaître comme comptes bloqués (voir le rapport)."
+    }
+    if ($R.Anonymise -or $R.BoitesAnonymisees) {
         $lblSource.ForeColor = $C.Error
     } else {
         $lblSource.ForeColor = $C.TextMuted
