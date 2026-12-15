@@ -56,10 +56,11 @@
     powershell.exe -ExecutionPolicy Bypass -File .\Check-IIS-Dec2026.ps1
 
 .NOTES
-    Version : 1.1 - 2026-12-11 (v1.1 : copies de System.Web.dll en retard regroupees par famille,
-              renommages de fichiers en attente retires du rapport ; v1.0 : reprend Check-NemesIIS v2.0,
-              heure exacte d'installation des mises a jour, date de chaque copie de System.Web.dll,
-              comparaison avec le dernier demarrage)
+    Version : 2.0 - 2026-12-15 (v2.0 : indicateurs consolides au 14/12 - Field Effect, watchTowr,
+              Huntress, Elastic ; web shells default_jsbg.ashx, sh.aspx et App_Web compiles ; handler
+              .q7x et en-tete X-Correlation-ID dans web.config ; marqueur NEMESIIS-RCE fractionne ;
+              comptes svc32, services zc<chiffres>, ruches zcj_*.hiv. v1.1 : copies de System.Web.dll
+              regroupees par famille. v1.0 : heure d'installation des correctifs, dates des DLL.)
     Auteur  : Jesto Informatique
     Contexte : serveur Windows, Windows PowerShell 5.1 ou PowerShell 7, administrateur requis.
               Fichier 100 % ASCII (messages sans accents) pour rester lisible quel que soit l'encodage.
@@ -73,7 +74,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$scriptVersion = '1.1'
+$scriptVersion = '2.0'
 $sinceDate = [datetime]::ParseExact($Since, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
 $runStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $reportFolder = Join-Path -Path $OutputFolder -ChildPath ("{0}-{1}" -f $env:COMPUTERNAME, $runStamp)
@@ -187,7 +188,17 @@ $iocIps = @(
     '45.86.68.64', '129.226.91.205', '38.102.85.181', '45.39.198.18', '132.243.175.158', '149.56.17.168',
     '134.255.225.217', '180.71.194.241', '38.242.137.130', '59.96.60.100', '104.243.43.115', '182.255.88.100',
     '177.231.251.14', '130.12.182.25', '186.240.199.73', '69.48.229.90', '144.208.127.163', '162.35.108.23',
-    '2.57.122.129', '172.105.169.125', '154.66.106.155', '91.92.43.233', '104.223.123.137'
+    '2.57.122.129', '172.105.169.125', '154.66.106.155', '91.92.43.233', '104.223.123.137',
+    # Ajouts consolides au 14/12 (Field Effect, watchTowr) : hotes de charge, C2, infrastructure
+    '179.43.140.215', '144.31.6.10', '172.245.80.44', '198.200.58.21', '198.46.87.192', '162.243.23.150',
+    '160.30.50.119', '146.19.49.222', '167.150.100.93', '170.231.239.86', '206.189.117.150', '176.111.224.22',
+    '107.172.10.154', '168.232.86.184', '185.93.68.89', '176.120.22.147', '156.246.93.111', '23.166.88.6',
+    # Scanners nemesiis-go (DigitalOcean) et outils NemesIIS sans exploitation
+    '64.227.72.63', '165.22.200.180', '188.166.120.117', '178.62.234.98', '167.71.76.59', '178.128.246.176',
+    '178.128.254.135', '159.223.230.42', '68.183.1.199', '188.166.51.155', '178.128.255.164', '167.71.66.220',
+    '167.99.45.48', '178.62.233.225', '167.86.122.185', '5.189.159.37', '103.94.227.35', '43.133.180.96',
+    '195.178.110.106', '154.201.91.13', '45.248.159.181', '132.243.219.70', '85.155.15.137', '202.162.101.218',
+    '191.217.215.31'
 )
 $iocIpSet = @{}
 foreach ($ip in $iocIps) { $iocIpSet[$ip] = $true }
@@ -197,13 +208,14 @@ $iocDomains = @(
     'kaquanhao.oss-cn-hongkong.aliyuncs.com', 'td-pool-01.f1push-eino.workers.dev', 'c05.45-39-198-18.sslip.io',
     '888317.xyz', 'gulf.moneroocean.stream', 'moneroocean.stream', 'xmr-eu1.nanopool.org', 'localaiphotoshop.com',
     'near-copper-alligator.myfilebase.com', 'un.info.np', 'docushare.b-cdn.net', '179.43.175.22.nip.io',
-    'foxxdentalpbx.mtechli.com', 'pub-9156483da38d45109355f96a7ae12cc1.r2.dev'
+    'foxxdentalpbx.mtechli.com', 'pub-9156483da38d45109355f96a7ae12cc1.r2.dev',
+    '179.43.140.215.nip.io', 'f1push-eino.workers.dev'
 )
 $iocDomainRegexPart = ($iocDomains | ForEach-Object { [regex]::Escape($_) }) -join '|'
 
 # Marqueurs et noms vus dans les commandes, scripts et sorties des attaquants
 $iocTextRegex = New-Object System.Text.RegularExpressions.Regex(
-    ('NEMESIIS|ENDNMSS|ARTEX-|HELLO_PS|ZCANARY|MARKEROK|__NO_WEBCONFIG__|\bNMT\d+-\d+-\d\b|\bHG[0-9a-f]{8}\b|Wmdrb|Jzoxe|RMSpQ|avkiller|v8agent|winhost\.exe|nm-helper|netsrv\.exe|tesst\.json|FinalNimAgent|GodPotato|Invoke-ConPtyShell|EfsRuntime\.cs|recovery-stage|Administrator_svc|/Swagger/(Display|Define|Activate|Demonstrate)/|filebin\.net/nemesiis|ValidationKeyInternal|DecryptionKeyInternal|' + $iocDomainRegexPart + '|' + $iocIpRegexPart),
+    ('NEMESIIS|ENDNMSS|ARTEX-|HELLO_PS|ZCANARY|MARKEROK|__NO_WEBCONFIG__|\bNMT\d+-\d+-\d\b|\bHG[0-9a-f]{8}\b|Wmdrb|Jzoxe|RMSpQ|avkiller|v8agent|winhost\.exe|nm-helper|netsrv\.exe|tesst\.json|FinalNimAgent|GodPotato|Invoke-ConPtyShell|EfsRuntime\.cs|recovery-stage|Administrator_svc|/Swagger/(Display|Define|Activate|Demonstrate)/|filebin\.net/nemesiis|ValidationKeyInternal|DecryptionKeyInternal|default_jsbg|X-Correlation-ID|poc_nemesiis_rce|\bkh_(of|ef)[0-9a-z]*|zcj_sam|zcj_sys|suFvKXWtWck|\bsvc_iis[0-9a-f]{6}\b|\bsvc32\b|\bhwmjob\b|\bSysSh2\b|pdbehhhxzp|\bZV7HqjIjz5\b|\b1hu1\.exe|\bwx\.exe|Online\.dll|\bzc\d{14,}\b|WinComponent|WinWatchdog|' + $iocDomainRegexPart + '|' + $iocIpRegexPart),
     [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
 
 $downloadCradleRegex = '(?i)DownloadString|DownloadFile|DownloadData|Net\.WebClient|Invoke-WebRequest|\biwr\b|Invoke-RestMethod|\birm\b|Start-BitsTransfer|certutil[^|]*-urlcache|FromBase64String'
@@ -246,16 +258,41 @@ $iocHashes = @{
     '69C51DEECD92D7B1BE6436D8FD81C49A6E6A6E4298210CF1DD13331647EB63B1' = 'D3.exe'
     '359DA271D6EDF327C626A7048780F8EAA30F4DF0564DA5D905686B8B4AFE4D64' = 'D2.exe'
     '9F43186FF13C5FF299C1B52B7BA1BFB82F7A48C7CD9620C9D66A58B99A565363' = 'S2.exe'
+    # Ajouts consolides au 14/12 (Field Effect, watchTowr)
+    '02C0FD66BEFA3EF31122FA7DCECF43510C1F067E93E43A0427EF98A72BCDECB0' = 'default_jsbg.ashx (web shell a en-tete X-Correlation-ID)'
+    'F7AD94DD80C54168EB486024DD143143543C0E930E4D6789D37B49C3D4088579' = 'avkiller_2d.zip (desactivation EDR)'
+    'F55DA5A1644F748D0FE6B7EE101A81DF3F6C061A6E45D887A31F0A33B3B2CB79' = 'outillage du chargeur fileless'
+    '0B197845E99680FEA65F703410A63B44DFEE66341CA3EE240127F6D6CE27C2DC' = 'outillage du chargeur fileless'
+    '768C0CDBDEB30C0A261EABEE8286FC673A6852D18AC920BC77B0EBA2C54E5075' = 'outillage du chargeur fileless'
+    '9BBE13477917DE0D3DCC1DF205F8B0E02DC718C352535782AB0EFF4E4CAD5364' = 'outillage du chargeur fileless'
+    '9448ECDF33EE8EEC45A7F9B77419D33FC26BEDE73A0E91202767F4968584E6DD' = 'outillage du chargeur fileless'
+    '8F5017D7EF7275B104EB17FEB92A83B93CA3FB2288541E4489FA8E03211C12E7' = 'outillage du chargeur fileless'
+    'BC732CE1F66A627DC1F8C65E31E5BB032986694938A312171DE3A1594AF3246C' = 'outillage du chargeur fileless'
+    'E6C868B117119C29BEB7D369093F8EE9690EFACBA12A8F666CDC139CA757EF9C' = 'outillage du chargeur fileless'
+    '9E684735A1345C850383ABFAFD7856D76AE00B0CC115B54E0E6A712A39BC41AB' = 'outillage du chargeur fileless'
+    '08647765735ED01360A42D314B5E322CE38BE7AE93F3C6031D26349F1F764856' = 'outillage du chargeur fileless'
+    '0391933F6BFDB120518AFDF9821B4400D7A1A8FF3062EBAE004714A8C07F3C93' = 'artefact watchTowr (NemesIIS)'
+    '0E71A911E48A1FFCC9CEC9360AEC694ECFAAB0334CE7A160087B2DDB93B0508E' = 'artefact watchTowr (NemesIIS)'
+    '189F357BBD2D63C055E3ECBF2C59A9E8037A68A703FE056DE34A7E0B210B0AC6' = 'artefact watchTowr (NemesIIS)'
+    '43ACB92C5B662F95037A3FA7CFE5FB321C4907364E120B6E13E2ED42C024BD21' = 'artefact watchTowr (NemesIIS)'
+    '581A0C3368A327AF66BECD559C2741D7EF92E9C52ACE9526B8F2BC8867E9CB7D' = 'artefact watchTowr (NemesIIS)'
+    '58E485B4CEC9F6B78FF7956F5CAF895A4BE458F49F3BF616AC922F8E15D1694B' = 'artefact watchTowr (NemesIIS)'
+    '62521ED82230A0EA3B995BD11719521E5BF17ABB70F67A94D01FB638AB79ED45' = 'artefact watchTowr (NemesIIS)'
+    '66C870377151DD55C26508E949663DEC1841185FA13151C58B70EF6AE0BB713E' = 'artefact watchTowr (NemesIIS)'
+    '88B08F341F2302607CC16F71CB6779B4094D2AF693E2837E992E3238250B78C9' = 'artefact watchTowr (NemesIIS)'
+    'B4997B6A00218A8294A8E43DE523380ABCF70DA14FE68EA6EE3FF9935FAB92BE' = 'artefact watchTowr (NemesIIS)'
+    'D2FCF28897DDC2137141D838B734664FF7592E03FCD467A433A51CB4976B4FB1' = 'artefact watchTowr (NemesIIS)'
+    'E996FD5DAC9FFC8576F342C49EF540C0A313D8CBABE17572C7EBE7C6197A1CEA' = 'artefact watchTowr (NemesIIS)'
 }
 
 # Noms de fichiers deposes (dossiers temporaires, Public, ProgramData)
-$knownDropRegex = '(?i)^(o_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt|nem_[0-9a-f]{8}\.txt|KB\d+\.tmp|svchost2\.exe|rb\.ps1|b\.dat|gp\.exe|grs\.exe|GodPotato-NET[24]\.exe|s\.b64|ncl\.b64|s\.tar|nm-helper\.exe|netsvc\.exe|netsrv\.exe|tesst\.json|m15\.dll|m25\.exe|iis2\.exe|cve\.exe|nw\.exe|nvm\.exe|zz\.exe|winsvc\.exe|v8agent\.exe|winhost\.exe|whsvc\.bat|whdl_curl\.log|AGHelper_x64\.exe|config_oegzvp\.tmp|hdbnljaf.*|zz_probe\.txt|inst\d+\.hta|p\d+\.hta|rns\.exe|ms-render\.exe|cfa64\.exe|FinalNimAgent\.exe|Administrator_svc\.ps1|recovery-stage\.ps1|EfsRuntime\.cs(\.gz)?|Invoke-ConPtyShell\.ps1|avkiller_2d\.zip|nxc\.exe)$'
+$knownDropRegex = '(?i)^(o_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt|nem_[0-9a-f]{8}\.txt|KB\d+\.tmp|svchost2\.exe|rb\.ps1|b\.dat|gp\.exe|grs\.exe|GodPotato-NET[24]\.exe|s\.b64|ncl\.b64|s\.tar|nm-helper\.exe|netsvc\.exe|netsrv\.exe|tesst\.json|m15\.dll|m25\.exe|iis2\.exe|cve\.exe|nw\.exe|nvm\.exe|zz\.exe|winsvc\.exe|v8agent\.exe|winhost\.exe|whsvc\.bat|whdl_curl\.log|AGHelper_x64\.exe|config_oegzvp\.tmp|hdbnljaf.*|zz_probe\.txt|inst\d+\.hta|p\d+\.hta|rns\.exe|ms-render\.exe|cfa64\.exe|FinalNimAgent\.exe|Administrator_svc\.ps1|recovery-stage\.ps1|EfsRuntime\.cs(\.gz)?|Invoke-ConPtyShell\.ps1|avkiller_2d\.zip|nxc\.exe|default_jsbg\.ashx|zcj_sam\.hiv|zcj_sys\.hiv|poc_nemesiis_rce\.txt|1hu1\.exe|wx\.exe|Online\.dll|svchost\.exe_\d\.b64|kh_(of|ef)[0-9a-z]+)$'
 # Noms ambigus, signales seulement dans C:\Windows\Temp, Public, ProgramData et profils de service ou de pool
 $contextDropRegex = '(?i)^(svc\.exe|svchost\.exe|p\.ps1|i\.bat|b\.bat|t\d*\.vbs|m\.hta|zoom\.exe|WINMM\.dll|sspicli\.dll|mswsock\.dll|updater\.exe|client\.exe|main\.exe|zz\.exe|file\.exe|z\.txt|o|e)$'
 $knownDropFolders = @("$env:ProgramData\netsvc", "$env:ProgramData\WinHost")
 
 # Noms de web shells publies
-$webShellNameRegex = '(?i)^(w[0-9a-f]{8}\.aspx|_vti_[0-9a-f]{6}\.aspx|nxw3b\.aspx|shell\.aspx|settings_prod_.*\.aspx|zz_probe\.txt)$'
+$webShellNameRegex = '(?i)^(w[0-9a-f]{8}\.aspx|_vti_[0-9a-f]{6}\.aspx|nxw3b\.aspx|shell\.aspx|sh\.aspx|default_jsbg\.ashx|settings_prod_.*\.aspx|App_Web_default\.aspx\.[0-9a-z]+\.[0-9a-z-]+\.dll|zz_probe\.txt|.*\.q7x)$'
 
 # Motifs de requete (journaux IIS, insensibles a la casse ; Unicode ecrit en \uXXXX)
 $nemesMarkerRegex = New-Object System.Text.RegularExpressions.Regex(
@@ -264,7 +301,7 @@ $nemesMarkerRegex = New-Object System.Text.RegularExpressions.Regex(
 $stemStartRegex = New-Object System.Text.RegularExpressions.Regex('^/:[\u201D\uFF02"?],1\)', [System.Text.RegularExpressions.RegexOptions]'Compiled')
 $userAgentRegex = New-Object System.Text.RegularExpressions.Regex('Nemesiis|NemesIIS-PoC|Killworld|NemesIIS-Key|iis2bleed', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
 $keyHuntRegex = New-Object System.Text.RegularExpressions.Regex('machinekey|validationkey|decryptionkey|autogenkey', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
-$shellRequestRegex = New-Object System.Text.RegularExpressions.Regex('/(w[0-9a-f]{8}|_vti_[0-9a-f]{6}|nxw3b|shell|settings_prod_[^/]*)\.aspx', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
+$shellRequestRegex = New-Object System.Text.RegularExpressions.Regex('/(w[0-9a-f]{8}|_vti_[0-9a-f]{6}|nxw3b|shell|sh|settings_prod_[^/]*)\.aspx|/default_jsbg\.ashx|\.q7x\b', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
 $shortNameRegex = New-Object System.Text.RegularExpressions.Regex('~\d', [System.Text.RegularExpressions.RegexOptions]'Compiled')
 $equivalenceRegex = New-Object System.Text.RegularExpressions.Regex('::\$DATA|//|%5c|\\|;|[. ]/|[. ]$|~\d', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
 
@@ -427,6 +464,7 @@ $info['Noms courts 8.3'] = $dot3Text -join ' | '
 $machineKeyFiles = @()
 $formsAuthFiles = @()
 $runAllManaged = @()
+$rogueHandlerFiles = @()
 $configCandidates = @()
 foreach ($root in $topRoots) { $configCandidates += @(Get-ChildItem -Path $root -Recurse -File -Filter 'web.config' -ErrorAction SilentlyContinue) }
 $configCandidates += @(Get-ChildItem -Path "$env:WINDIR\Microsoft.NET\Framework*\v*\Config\*.config" -File -ErrorAction SilentlyContinue)
@@ -437,10 +475,12 @@ foreach ($configFile in $configCandidates) {
     if ($text -match '(?is)<machineKey[^>]*(validationKey|decryptionKey)\s*=\s*"(?!AutoGenerate)[0-9a-f]{16,}') { $machineKeyFiles += $configFile.FullName }
     if ($text -match '(?is)<authentication[^>]*mode\s*=\s*"Forms"' -and $text -match '(?is)<location\s+path|<authorization>') { $formsAuthFiles += $configFile.FullName }
     if ($text -match '(?is)runAllManagedModulesForAllRequests\s*=\s*"true"') { $runAllManaged += $configFile.FullName }
+    if ($text -match '(?is)(path="[^"]*\.q7x"|<add[^>]*\.(q7x|ashx)"[^>]*(PageHandlerFactory|SimpleHandlerFactory)|default_jsbg|X-Correlation-ID|type="[^"]*,\s*App_Web_)') { $rogueHandlerFiles += $configFile.FullName }
     if ($text -match '(?is)<compilation[^>]*tempDirectory\s*=\s*"([^"]+)"') { $tempDirectories += [Environment]::ExpandEnvironmentVariables($Matches[1]) }
 }
 $info['machineKey explicites (web.config)'] = if ($machineKeyFiles) { "{0} : {1}" -f $machineKeyFiles.Count, ($machineKeyFiles -join ' ; ') } else { 'aucun' }
 $info['Authentification Forms avec regles d''acces'] = if ($formsAuthFiles) { "{0} : {1}" -f $formsAuthFiles.Count, ($formsAuthFiles -join ' ; ') } else { 'aucune' }
+foreach ($rogue in @($rogueHandlerFiles | Sort-Object -Unique)) { Add-Finding 'CRITIQUE' 'Web shell' 'web.config declarant un handler suspect (.q7x, default_jsbg, X-Correlation-ID ou type App_Web) : signature de web shell NemesIIS.' $rogue }
 Add-Coverage ("Fichiers de configuration analyses : {0}" -f $configCandidates.Count)
 
 # =============================================================================================
