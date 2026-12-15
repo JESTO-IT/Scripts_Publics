@@ -56,6 +56,11 @@
     powershell.exe -ExecutionPolicy Bypass -File .\Check-IIS-Dec2026.ps1
 
 .NOTES
+    Version : 2.1 - 2026-12-15 (v2.1 : reduction des faux positifs - le handler suspect n'est plus
+              cherche dans les web.config du framework (.ashx/SimpleHandlerFactory par defaut) ; les
+              scanners de traversee /.../ ne sont plus etiquetes NemesIIS ; binaires signes Microsoft
+              et dossier bin\roslyn exclus ; archives .zip/.tar en INFO ; fichiers d'application modifies
+              regroupes en une ligne ; connexions sortantes de w3wp vers un port base de donnees ignorees.)
     Version : 2.0 - 2026-12-15 (v2.0 : indicateurs consolides au 14/12 - Field Effect, watchTowr,
               Huntress, Elastic ; web shells default_jsbg.ashx, sh.aspx et App_Web compiles ; handler
               .q7x et en-tete X-Correlation-ID dans web.config ; marqueur NEMESIIS-RCE fractionne ;
@@ -74,7 +79,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$scriptVersion = '2.0'
+$scriptVersion = '2.1'
 $sinceDate = [datetime]::ParseExact($Since, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
 $runStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $reportFolder = Join-Path -Path $OutputFolder -ChildPath ("{0}-{1}" -f $env:COMPUTERNAME, $runStamp)
@@ -296,7 +301,7 @@ $webShellNameRegex = '(?i)^(w[0-9a-f]{8}\.aspx|_vti_[0-9a-f]{6}\.aspx|nxw3b\.asp
 
 # Motifs de requete (journaux IIS, insensibles a la casse ; Unicode ecrit en \uXXXX)
 $nemesMarkerRegex = New-Object System.Text.RegularExpressions.Regex(
-    '%E2%80%9[CD]|%E2%80%A[89]|%u20(1c|1d|28|29)|%EF%BC%82|%uff02|[\u201C\u201D\u2028\u2029\uFF02]|aspnet_webadmin|winsxs|/\.{3,}/|Shared[+\s]Sub[+\s]New|HttpContext\.Current\.Response|Sub[+\s]R\(__ctrl\)|\bo_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt|NEMESIIS|ENDNMSS',
+    '%E2%80%9[CD]|%E2%80%A[89]|%u20(1c|1d|28|29)|%EF%BC%82|%uff02|[\u201C\u201D\u2028\u2029\uFF02]|aspnet_webadmin|winsxs|Shared[+\s]Sub[+\s]New|HttpContext\.Current\.Response|Sub[+\s]R\(__ctrl\)|\bo_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt|NEMESIIS|ENDNMSS',
     [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
 $stemStartRegex = New-Object System.Text.RegularExpressions.Regex('^/:[\u201D\uFF02"?],1\)', [System.Text.RegularExpressions.RegexOptions]'Compiled')
 $userAgentRegex = New-Object System.Text.RegularExpressions.Regex('Nemesiis|NemesIIS-PoC|Killworld|NemesIIS-Key|iis2bleed', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled')
@@ -475,7 +480,7 @@ foreach ($configFile in $configCandidates) {
     if ($text -match '(?is)<machineKey[^>]*(validationKey|decryptionKey)\s*=\s*"(?!AutoGenerate)[0-9a-f]{16,}') { $machineKeyFiles += $configFile.FullName }
     if ($text -match '(?is)<authentication[^>]*mode\s*=\s*"Forms"' -and $text -match '(?is)<location\s+path|<authorization>') { $formsAuthFiles += $configFile.FullName }
     if ($text -match '(?is)runAllManagedModulesForAllRequests\s*=\s*"true"') { $runAllManaged += $configFile.FullName }
-    if ($text -match '(?is)(path="[^"]*\.q7x"|<add[^>]*\.(q7x|ashx)"[^>]*(PageHandlerFactory|SimpleHandlerFactory)|default_jsbg|X-Correlation-ID|type="[^"]*,\s*App_Web_)') { $rogueHandlerFiles += $configFile.FullName }
+    if ($configFile.FullName -notmatch '(?i)\\Microsoft\.NET\\Framework' -and $text -match '(?is)(path="[^"]*\.q7x"|<add[^>]*verb[^>]*path="[^"]*\.q7x"|default_jsbg|X-Correlation-ID|type="[^"]*,\s*App_Web_[0-9a-z]{6,})') { $rogueHandlerFiles += $configFile.FullName }
     if ($text -match '(?is)<compilation[^>]*tempDirectory\s*=\s*"([^"]+)"') { $tempDirectories += [Environment]::ExpandEnvironmentVariables($Matches[1]) }
 }
 $info['machineKey explicites (web.config)'] = if ($machineKeyFiles) { "{0} : {1}" -f $machineKeyFiles.Count, ($machineKeyFiles -join ' ; ') } else { 'aucun' }
@@ -884,10 +889,20 @@ foreach ($mallox in @(Get-ChildItem -Path "$env:WINDIR\System32" -File -Filter '
 $shellContentRegex = '(?i)eval\s*\(\s*Request|Request\.Item\s*\[|Process\.Start|ProcessStartInfo|Assembly\.Load\s*\(|Convert\.FromBase64String\s*\(\s*Request|cmd\.exe\s*/c|WScript\.Shell|CreateObject\s*\(\s*"WScript|System\.Diagnostics\.Process'
 $inputRegex = '(?i)Request\s*(\[|\.(Item|Form|QueryString|Params|Files|InputStream|BinaryRead|Headers|Cookies))'
 $webScanned = 0
+$siteModified = New-Object System.Collections.ArrayList
+function Test-SignedMicrosoft {
+    param([string]$Path)
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $Path -ErrorAction Stop
+        return ($sig.Status -eq 'Valid' -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject -match '(?i)Microsoft (Corporation|Windows)')
+    } catch { return $false }
+}
 foreach ($root in $topRoots) {
     Add-Coverage "Racine web analysee : $root"
     foreach ($webFile in @(Get-ChildItem -Path $root -Recurse -File -Force -ErrorAction SilentlyContinue)) {
         $isRecent = $webFile.LastWriteTime -ge $sinceDate -or $webFile.CreationTime -ge $sinceDate
+        # Dossiers de l'outil de compilation ASP.NET (Roslyn) : binaires Microsoft legitimes
+        $isCompilerDir = $webFile.DirectoryName -match '(?i)\\bin\\roslyn(\\|$)'
         if ($webFile.Name -match $webShellNameRegex) {
             Add-Finding 'CRITIQUE' 'Web shell' ("Nom de fichier publie (web shell des campagnes de decembre), modifie le {0}." -f $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) $webFile.FullName
             [void]$filesToHash.Add($webFile)
@@ -899,27 +914,42 @@ foreach ($root in $topRoots) {
             if ($content) {
                 $hasExec = $content -match $shellContentRegex
                 $hasInput = $content -match $inputRegex
+                $isClassicAsp = $webFile.Extension -match '^\.(asp|asa)$'
                 if ($iocTextRegex.IsMatch($content)) {
                     Add-Finding 'CRITIQUE' 'Web shell' 'Page contenant un indicateur des campagnes de decembre.' $webFile.FullName
                 } elseif ($hasExec -and $hasInput) {
-                    $severity = if ($isRecent) { 'ELEVE' } else { 'MOYEN' }
-                    Add-Finding $severity 'Web shell possible' ("Page qui execute du code a partir de la requete (modifiee le {0}). Verifier qu'elle fait partie de l'application." -f $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) $webFile.FullName
+                    # ASP classique : beaucoup de fichiers applicatifs (database.asp, helpers) lisent Request
+                    # et instancient des objets ; severite reduite et verification humaine attendue.
+                    $severity = if ($isClassicAsp) { 'MOYEN' } elseif ($isRecent) { 'ELEVE' } else { 'MOYEN' }
+                    $note = if ($isClassicAsp) { ' (ASP classique : souvent un fichier applicatif legitime, a confirmer)' } else { '' }
+                    Add-Finding $severity 'Web shell possible' ("Page qui execute du code a partir de la requete (modifiee le {0}).{1}" -f $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm'), $note) $webFile.FullName
                 } elseif ($isRecent) {
-                    Add-Finding 'INFO' 'Site modifie' ("Page modifiee le {0} (deploiement legitime ?)." -f $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) $webFile.FullName
+                    [void]$siteModified.Add(("{0} ({1})" -f $webFile.FullName, $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))
                 }
             }
-            if ($webFile.Name -match '^_vti_' -or $webFile.DirectoryName -match '(?i)\\(aspnet_client|system_web|App_Start)(\\|$)') {
-                Add-Finding 'ELEVE' 'Web shell possible' 'Page dynamique dans un dossier inscriptible ou technique (aspnet_client, system_web, App_Start) : emplacement utilise pour les web shells _vti_.' $webFile.FullName
+            if ($webFile.Name -match '^_vti_[0-9a-f]{6}') {
+                Add-Finding 'ELEVE' 'Web shell possible' 'Page au nom _vti_ dans une racine web : motif de web shell NemesIIS.' $webFile.FullName
             }
-        } elseif ($isRecent -and $webFile.Extension -match '^\.(exe|bat|cmd|ps1|vbs|hta|b64|tar|zip)$') {
-            Add-Finding 'ELEVE' 'Fichier depose' ("Executable ou archive cree dans une racine web le {0} (ex. copie de certutil c.exe, archive du site)." -f $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) $webFile.FullName
+        } elseif ($isRecent -and -not $isCompilerDir -and $webFile.Extension -match '^\.(exe|bat|cmd|ps1|vbs|hta|b64)$') {
+            if (Test-SignedMicrosoft -Path $webFile.FullName) {
+                [void]$siteModified.Add(("{0} (signe Microsoft, {1})" -f $webFile.FullName, $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))
+            } else {
+                Add-Finding 'ELEVE' 'Fichier depose' ("Executable ou script cree dans une racine web le {0} (non signe Microsoft ; ex. copie de certutil, implant)." -f $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) $webFile.FullName
+                [void]$filesToHash.Add($webFile)
+            }
+        } elseif ($isRecent -and $webFile.Extension -match '^\.(tar|zip|7z|gz)$') {
+            [void]$siteModified.Add(("{0} (archive, {1})" -f $webFile.FullName, $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))
             [void]$filesToHash.Add($webFile)
-        } elseif ($isRecent -and $webFile.Extension -match '^\.(config|dll)$') {
-            Add-Finding 'INFO' 'Site modifie' ("Fichier modifie le {0} (deploiement legitime ?)." -f $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) $webFile.FullName
+        } elseif ($isRecent -and -not $isCompilerDir -and $webFile.Extension -match '^\.(config|dll)$') {
+            [void]$siteModified.Add(("{0} ({1})" -f $webFile.FullName, $webFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))
         }
     }
 }
+if ($siteModified.Count -gt 0) {
+    Add-Finding 'INFO' 'Site modifie' ("{0} fichier(s) d'application modifie(s) ou ajoute(s) depuis le {1} dans les racines web (normal sur une application active et apres l'installation des correctifs ; a confronter aux journaux IIS). Exemples : {2}" -f $siteModified.Count, $Since, (($siteModified | Select-Object -First 6) -join ' ; '))
+}
 Add-Coverage "Pages web dynamiques analysees (contenu) : $webScanned"
+Add-Coverage "Fichiers d'application recents regroupes (Site modifie) : $($siteModified.Count)"
 
 foreach ($file in $filesToHash) {
     $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
@@ -1127,9 +1157,12 @@ if (Get-Command -Name Get-NetTCPConnection -ErrorAction SilentlyContinue) {
         $owner = ($allProcesses | Where-Object { $_.ProcessId -eq $connection.OwningProcess } | Select-Object -First 1).Name
         Add-Finding 'CRITIQUE' 'Reseau' ("Connexion {0} vers une IP publiee {1}:{2} (processus {3})" -f $connection.State, $connection.RemoteAddress, $connection.RemotePort, $owner) ''
     }
-    $w3wpOut = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $w3wpIds -contains $_.OwningProcess -and $_.RemoteAddress -notmatch '^(127\.|::1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|fe80|0\.0\.0\.0)' -and $_.LocalPort -notin 80, 443 })
-    foreach ($connection in ($w3wpOut | Select-Object -First 10)) {
-        Add-Finding 'MOYEN' 'Reseau' ("Connexion sortante de w3wp.exe vers {0}:{1} (a verifier : base de donnees ou API externe legitime ?)" -f $connection.RemoteAddress, $connection.RemotePort) ''
+    $dbPorts = 1433, 1434, 3306, 5432, 1521, 1522, 27017, 6379, 11211, 5000, 8080
+    $w3wpOut = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $w3wpIds -contains $_.OwningProcess -and $_.RemoteAddress -notmatch '^(127\.|::1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|fe80|0\.0\.0\.0)' -and $_.LocalPort -notin 80, 443 -and $_.RemotePort -notin $dbPorts })
+    $w3wpOutUnique = @($w3wpOut | Select-Object -Property RemoteAddress, RemotePort -Unique)
+    foreach ($connection in ($w3wpOutUnique | Select-Object -First 10)) {
+        $severity = if ($iocIpSet.ContainsKey($connection.RemoteAddress)) { 'CRITIQUE' } else { 'INFO' }
+        Add-Finding $severity 'Reseau' ("Connexion sortante de w3wp.exe vers {0}:{1} (hors base de donnees ; API externe legitime ?)" -f $connection.RemoteAddress, $connection.RemotePort) ''
     }
 }
 if (Get-Command -Name Get-DnsClientCache -ErrorAction SilentlyContinue) {
