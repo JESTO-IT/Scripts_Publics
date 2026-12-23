@@ -16,6 +16,10 @@
       Info         constat à examiner, sans valeur attendue unique ;
       Non vérifié  lecture impossible (le plus souvent : droits administrateur requis).
 
+    Note sur 100 : conformes / (conformes + à corriger). Un réglage affaibli compte double. Les « Info » et
+    les « Non vérifié » ne comptent pas. La note est plafonnée à 50 en cas de défaut grave : pare-feu coupé,
+    antivirus inactif, Windows sans correctifs, mot de passe en clair dans le registre.
+
     Chaque réglage est aussi comparé au réglage d'origine de Windows :
       Durci        conforme, et plus strict que le réglage d'origine ;
       Affaibli     à corriger, et moins strict que le réglage d'origine (souvent un dépannage oublié) ;
@@ -44,7 +48,7 @@
     .\Get-DurcissementPoste.ps1 -DossierRapport 'C:\Temp' -SansOuverture
 
 .NOTES
-    Version   : 1.5 – 2026-12-22 (ports en écoute croisés avec le pare-feu)
+    Version   : 1.6 – 2026-12-22 (note sur 100)
     Auteur    : Jesto Informatique – www.jesto.fr
     Prérequis : Windows 10/11 ou Windows Server 2016 et plus, Windows PowerShell 5.1 ou PowerShell 7.
                 Aucun module à installer, aucune connexion Internet nécessaire.
@@ -57,7 +61,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$VersionScript = '1.5'
+$VersionScript = '1.6'
 $UrlCis = 'https://www.cisecurity.org/benchmark/microsoft_windows_desktop'
 $JoursCorrectifMax = 35
 $JoursSignatureMax = 3
@@ -1037,6 +1041,23 @@ foreach ($statut in @('À corriger', 'Info', 'Non vérifié', 'OK')) { $comptes[
 $besoinAdmin = @($script:Resultats | Where-Object { $_.Constat -match 'droits administrateur' -and $_.Statut -eq 'Non vérifié' }).Count
 $affaiblis = @($script:Resultats | Where-Object { $_.'Face à Windows' -eq 'Affaibli' })
 $durcis = @($script:Resultats | Where-Object { $_.'Face à Windows' -eq 'Durci' })
+
+# Note sur 100, sur les seuls contrôles qui ont une valeur attendue et qui ont pu être faits
+$graves = @($script:Resultats | Where-Object {
+    $_.Statut -eq 'À corriger' -and (
+        ($_.'Contrôle' -like 'Profil *' -and $_.'Face à Windows' -eq 'Affaibli' -and $_.Constat -like 'Inactif*') -or
+        $_.'Contrôle' -in @('Antivirus en temps réel', 'Version de Windows supportée') -or
+        ($_.'Contrôle' -eq 'Ouverture de session automatique' -and $_.Constat -like '*en clair dans le registre (*'))
+})
+$note = $null
+$notePlafonnee = $false
+$totalNote = $comptes['OK'] + $comptes['À corriger'] + $affaiblis.Count
+if ($totalNote -gt 0) {
+    $note = [int][math]::Round(100 * $comptes['OK'] / $totalNote, [System.MidpointRounding]::AwayFromZero)
+    if ($comptes['À corriger'] -gt 0 -and $note -gt 99) { $note = 99 }
+    if ($graves.Count -gt 0 -and $note -gt 50) { $note = 50; $notePlafonnee = $true }
+}
+$texteNote = if ($null -eq $note) { 'non calculée' } else { "$note / 100" }
 $dateRapport = Get-Date
 $nomSysteme = "$($systeme.Caption -replace '^Microsoft ', '') $versionWindows (version $build.$revision)"
 $classes = @{ 'À corriger' = 'ko'; 'Info' = 'inf'; 'Non vérifié' = 'nv'; 'OK' = 'okc' }
@@ -1110,6 +1131,10 @@ td { overflow-wrap: anywhere; }
   .jesto-header, th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
 .inf { color: var(--accent); font-weight: bold; }
+.note { display: flex; align-items: center; gap: 1.2rem; border-left: 4px solid var(--jesto-or); }
+.nval { font-size: 2.6rem; font-weight: bold; color: var(--heading); white-space: nowrap; line-height: 1.1; }
+@media (max-width: 560px) { .note { flex-direction: column; align-items: flex-start; gap: .4rem; } }
+@media (min-width: 1200px) { .kpis { grid-template-columns: repeat(6, 1fr); } }
 .niv { font-size: .85em; font-weight: normal; }
 .nv { color: var(--text-muted); font-weight: bold; }
 .kpi.k-ko { border-left-color: var(--alerte); }
@@ -1135,6 +1160,7 @@ $h = [System.Text.StringBuilder]::new()
 [void]$h.AppendLine("<title>Durcissement de $(Get-Html $env:COMPUTERNAME)</title><style>$css</style></head><body>")
 [void]$h.AppendLine("<header class=`"jesto-header`"><div class=`"in`"><img class=`"jesto-logo`" src=`"$logo`" alt=`"`"><span class=`"jesto-brand`">Jesto Informatique</span><span class=`"jesto-doc-title`">Durcissement d'un poste Windows</span></div></header><main>")
 [void]$h.AppendLine("<h1>Durcissement de $(Get-Html $env:COMPUTERNAME)</h1><p class=`"jesto-version`">Contrôle du $($dateRapport.ToString('dd/MM/yyyy HH:mm')) – $(Get-Html $nomSysteme) – script version $VersionScript</p>")
+[void]$h.AppendLine("<div class=`"card note`"><div class=`"nval`">$texteNote</div><div><strong>Note du poste</strong><br>Sur les $($comptes['OK'] + $comptes['À corriger']) réglages notés par ce script$(if ($comptes['Non vérifié'] -gt 0) { ", $($comptes['Non vérifié']) contrôle(s) n'ayant pas pu être faits" }). Elle ne mesure pas toute la sécurité du poste.$(if ($notePlafonnee) { "<br><span class='ko'>Note plafonnée à 50 : $(Get-Html (($graves | ForEach-Object { if ($_.'Contrôle' -like 'Profil *') { "pare-feu coupé ($($_.'Contrôle'.ToLower()))" } elseif ($_.'Contrôle' -like 'Antivirus*') { 'antivirus inactif' } elseif ($_.'Contrôle' -like 'Version*') { 'Windows ne reçoit plus de correctifs' } else { 'mot de passe en clair dans le registre' } }) -join ', ')).</span>" })</div></div>")
 [void]$h.AppendLine('<div class="kpis">')
 [void]$h.AppendLine("<div class=`"kpi k-ok`"><div class=`"val`">$($comptes['OK'])</div><div class=`"lib`">conformes, sur $($script:Resultats.Count) contrôles</div></div>")
 [void]$h.AppendLine("<div class=`"kpi k-ok`"><div class=`"val`">$($durcis.Count)</div><div class=`"lib`">durcissements : conformes et plus stricts que Windows d'origine</div></div>")
@@ -1159,12 +1185,12 @@ foreach ($famille in ($script:Resultats | Group-Object -Property Famille | Sort-
     }
     [void]$h.AppendLine('</tbody></table>')
 }
-[void]$h.AppendLine("<h2>Lire ce rapport</h2><div class=`"card`"><ul><li>Les numéros renvoient au <a href=`"$UrlCis`" target=`"_blank`" rel=`"noopener`">CIS Microsoft Windows 11 Enterprise Benchmark</a>, version 5.0.1. Le CIS ne publie pas de page par recommandation : le lien mène au téléchargement du document.</li><li>« Durci » et « Affaibli » comparent le réglage à celui d'un Windows neuf. Quand ce réglage d'origine dépend de la version, de l'édition ou du matériel, le script ne se prononce pas : les deux nombres sont donc des minimums.</li><li>Les règles de pare-feu lues sont celles du poste. Celles posées par une stratégie de groupe ou par Intune ne sont pas examinées.</li><li>« Hors CIS » : contrôle ajouté par Jesto, ou sans recommandation équivalente dans cette version.</li><li>Ce rapport couvre une sélection de réglages, pas l'ensemble du référentiel. Un poste sans point à corriger n'est pas pour autant à l'abri.</li><li>Testez chaque correction sur un poste avant de la généraliser : signature SMB, NTLM ou NetBIOS peuvent couper l'accès à un copieur ou à un NAS ancien.</li><li>Ce fichier décrit les faiblesses du poste : ne le diffusez pas.</li></ul></div>")
+[void]$h.AppendLine("<h2>Lire ce rapport</h2><div class=`"card`"><ul><li>Les numéros renvoient au <a href=`"$UrlCis`" target=`"_blank`" rel=`"noopener`">CIS Microsoft Windows 11 Enterprise Benchmark</a>, version 5.0.1. Le CIS ne publie pas de page par recommandation : le lien mène au téléchargement du document.</li><li>Note : conformes ÷ (conformes + à corriger), un réglage affaibli comptant double. Les « Info » et les « Non vérifié » ne comptent pas. Un défaut grave (pare-feu coupé, antivirus inactif, Windows sans correctifs, mot de passe en clair) la plafonne à 50. Elle peut donc changer selon que le script est lancé ou non en administrateur.</li><li>« Durci » et « Affaibli » comparent le réglage à celui d'un Windows neuf. Quand ce réglage d'origine dépend de la version, de l'édition ou du matériel, le script ne se prononce pas : les deux nombres sont donc des minimums.</li><li>Les règles de pare-feu lues sont celles du poste. Celles posées par une stratégie de groupe ou par Intune ne sont pas examinées.</li><li>« Hors CIS » : contrôle ajouté par Jesto, ou sans recommandation équivalente dans cette version.</li><li>Ce rapport couvre une sélection de réglages, pas l'ensemble du référentiel. Un poste sans point à corriger n'est pas pour autant à l'abri.</li><li>Testez chaque correction sur un poste avant de la généraliser : signature SMB, NTLM ou NetBIOS peuvent couper l'accès à un copieur ou à un NAS ancien.</li><li>Ce fichier décrit les faiblesses du poste : ne le diffusez pas.</li></ul></div>")
 [void]$h.AppendLine("</main><footer class=`"jesto-footer`"><div class=`"in`"><img src=`"$logo`" alt=`"`"><span class=`"brand`">Jesto Informatique</span><span class=`"right`">www.jesto.fr</span></div></footer></body></html>")
 
 $codeSortie = if ($comptes['À corriger'] -gt 0) { 1 } else { 0 }
 $cheminHtml = $null
-$note = ''
+$message = ''
 try {
     if (-not $DossierRapport) {
         $documents = [Environment]::GetFolderPath('MyDocuments')
@@ -1178,9 +1204,9 @@ try {
     [System.IO.File]::WriteAllText("$base.html", $h.ToString(), $utf8)
     [System.IO.File]::WriteAllLines("$base.csv", [string[]]@($script:Resultats | ConvertTo-Csv -Delimiter ';' -NoTypeInformation), $utf8)
     $cheminHtml = "$base.html"
-    $note = "Rapport : $base.html`r`nExport  : $base.csv"
+    $message = "Rapport : $base.html`r`nExport  : $base.csv"
 } catch {
-    $note = "[ERREUR] Rapport non écrit dans $DossierRapport : $($_.Exception.Message)"
+    $message = "[ERREUR] Rapport non écrit dans $DossierRapport : $($_.Exception.Message)"
     $codeSortie = 3
 }
 
@@ -1188,13 +1214,14 @@ $sortie = [System.Text.StringBuilder]::new()
 [void]$sortie.AppendLine('')
 [void]$sortie.AppendLine("================ Durcissement de $env:COMPUTERNAME ================")
 [void]$sortie.AppendLine($nomSysteme)
+[void]$sortie.AppendLine("Note : $texteNote$(if ($notePlafonnee) { ' (plafonnée, défaut grave)' })")
 [void]$sortie.AppendLine("À corriger : $($comptes['À corriger'])   Info : $($comptes['Info'])   Non vérifié : $($comptes['Non vérifié'])   OK : $($comptes['OK'])")
 [void]$sortie.AppendLine("Durcissements : $($durcis.Count)   Affaiblissements : $($affaiblis.Count)")
 if ($besoinAdmin -gt 0) { [void]$sortie.AppendLine("Contrôle partiel : $besoinAdmin contrôle(s) demandent les droits administrateur.") }
 [void]$sortie.AppendLine('')
 foreach ($r in ($script:Resultats | Where-Object { $_.Statut -eq 'À corriger' })) { [void]$sortie.AppendLine("[$(if ($r.'Face à Windows' -eq 'Affaibli') { 'Affaibli' } else { 'À corriger' })] $($r.'Contrôle') : $($r.Constat)") }
 [void]$sortie.AppendLine('')
-[void]$sortie.AppendLine($note)
+[void]$sortie.AppendLine($message)
 [void]$sortie.AppendLine('Jesto Informatique, www.jesto.fr')
 Write-Output $sortie.ToString()
 
